@@ -1,0 +1,6 @@
+/target/
+/target_crate/target/
+/lean_verify/.lake/
+/lean_verify/*.llbc
+/opam-*-linux
+

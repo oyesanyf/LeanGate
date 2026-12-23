@@ -1,0 +1,277 @@
+use crate::config::Config;
+use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_integrity};
+use crate::pipeline::{audit_axioms, run_full_verification};
+use crate::rattle::run_rattle_verification;
+use crate::security::scan_rust_security;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+fn invalid_request(id: Value, detail: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32600, "message": format!("Invalid Request: {}", detail) }
+    })
+}
+
+fn process_line(cfg: &Config, line: &str) -> Result<Option<Value>> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+            })));
+        }
+    };
+
+    if !req.is_object() {
+        return Ok(Some(invalid_request(
+            Value::Null,
+            "request must be a JSON object",
+        )));
+    }
+
+    let id_opt = req.get("id").cloned();
+
+    if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Ok(Some(invalid_request(
+            id_opt.unwrap_or(Value::Null),
+            "\"jsonrpc\" must be \"2.0\"",
+        )));
+    }
+
+    // JSON-RPC notifications have no `id` and must not receive a response.
+    let Some(id) = id_opt else {
+        return Ok(None);
+    };
+
+    let Some(method) = req.get("method").and_then(|m| m.as_str()) else {
+        return Ok(Some(invalid_request(
+            id,
+            "\"method\" must be a string",
+        )));
+    };
+
+    let response = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "leangate", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "leangate_verify",
+                        "description": "Runs full fail-closed verification: SHA-256 spec lock, Rust security gate, Charon/Aeneas extraction, forbidden-token hygiene scan, lake build --wfail, and #print axioms audit.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "skip_extract": {
+                                    "type": "boolean",
+                                    "description": "Skip Charon/Aeneas extraction and verify existing Lean files directly."
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "leangate_security_scan",
+                        "description": "Scans the target Rust crate for unsafe blocks, raw pointers, FFI, subprocess/FS access, and runs cargo-audit if installed.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "leangate_check_hygiene",
+                        "description": "Verifies Spec.lean SHA-256 lock and scans Lean files for sorry, admit, native_decide, sorryAx, or custom axioms.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "leangate_audit_axioms",
+                        "description": "Runs `#print axioms` against the configured headline theorem and enforces the foundational axiom allowlist.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "leangate_rattle_verify",
+                        "description": "Advisory research-preview Rattle/AnTT verification: checks isolated cache, pinned `.rt` contracts + Bazel build files, threat-model hygiene, and external rattle/antt binaries.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let tool_name = req
+                .pointer("/params/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+
+            let (is_error, payload) = match tool_name {
+                "leangate_verify" => {
+                    let arg_skip_extract = req
+                        .pointer("/params/arguments/skip_extract")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let report = run_full_verification(cfg, cfg.skip_extract || arg_skip_extract);
+                    (!report.verified, serde_json::to_string_pretty(&report)?)
+                }
+                "leangate_security_scan" => {
+                    match scan_rust_security(&cfg.rust_crate_dir, cfg.run_cargo_audit) {
+                        Ok(report) => (!report.passed, serde_json::to_string_pretty(&report)?),
+                        Err(e) => (
+                            true,
+                            json!({ "ok": false, "error": e.to_string() }).to_string(),
+                        ),
+                    }
+                }
+                "leangate_check_hygiene" => {
+                    match verify_spec_integrity(&cfg.spec_file, &cfg.spec_hash_file).and_then(|_| {
+                        check_forbidden_tokens_with_excludes(
+                            &cfg.lean_project_dir,
+                            cfg.strict_hygiene,
+                            &cfg.exclude_lean_dirs,
+                        )
+                    }) {
+                        Ok(scanned) => (
+                            false,
+                            json!({
+                                "ok": true,
+                                "scanned_files": scanned,
+                                "message": "Spec lock and Lean hygiene passed."
+                            })
+                            .to_string(),
+                        ),
+                        Err(e) => (
+                            true,
+                            json!({ "ok": false, "error": e.to_string() }).to_string(),
+                        ),
+                    }
+                }
+                "leangate_audit_axioms" => match audit_axioms(cfg) {
+                    Ok(axioms) => (
+                        false,
+                        json!({
+                            "ok": true,
+                            "theorem": cfg.headline_theorem,
+                            "axioms_used": axioms
+                        })
+                        .to_string(),
+                    ),
+                    Err(e) => (
+                        true,
+                        json!({ "ok": false, "error": e.to_string() }).to_string(),
+                    ),
+                },
+                "leangate_rattle_verify" => {
+                    let report = run_rattle_verification(&cfg.rattle);
+                    (!report.passed, serde_json::to_string_pretty(&report)?)
+                }
+                _ => (
+                    true,
+                    json!({ "ok": false, "error": format!("Unknown tool: {}", tool_name) })
+                        .to_string(),
+                ),
+            };
+
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": payload }],
+                    "isError": is_error
+                }
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+        }),
+    };
+
+    Ok(Some(response))
+}
+
+pub fn serve_stdio(cfg: &Config) -> Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if let Some(response) = process_line(cfg, &line)? {
+            writeln!(stdout, "{}", response)?;
+            stdout.flush()?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_jsonrpc_and_method_and_notifications() {
+        let cfg = Config::default();
+
+        // Malformed JSON -> -32700
+        let parse_err = process_line(&cfg, "{bad json").unwrap().unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+
+        // Non-object -> -32600
+        let non_obj = process_line(&cfg, "[1, 2]").unwrap().unwrap();
+        assert_eq!(non_obj["error"]["code"], -32600);
+        assert_eq!(non_obj["id"], Value::Null);
+
+        // Wrong jsonrpc version -> -32600
+        let bad_ver = process_line(&cfg, r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad_ver["error"]["code"], -32600);
+        assert_eq!(bad_ver["id"], 7);
+
+        // Missing or non-string method with id -> -32600
+        let no_method = process_line(&cfg, r#"{"jsonrpc":"2.0","id":8}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(no_method["error"]["code"], -32600);
+        assert_eq!(no_method["id"], 8);
+
+        let num_method = process_line(&cfg, r#"{"jsonrpc":"2.0","id":9,"method":123}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(num_method["error"]["code"], -32600);
+        assert_eq!(num_method["id"], 9);
+
+        // Notification -> silent (None)
+        let notif = process_line(&cfg, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .unwrap();
+        assert!(notif.is_none());
+
+        // tools/list returns all 5 tools without lock-spec or rattle-lock
+        let list = process_line(&cfg, r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#)
+            .unwrap()
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        assert!(tools.iter().any(|t| t["name"] == "leangate_rattle_verify"));
+        assert!(!tools.iter().any(|t| t["name"] == "leangate_rattle_lock"));
+        assert!(!tools.iter().any(|t| t["name"] == "leangate_lock_spec"));
+    }
+}
