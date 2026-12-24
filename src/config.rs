@@ -176,6 +176,8 @@ impl Config {
             if let Some(ref mut p) = cfg.rattle.isolated_cache_dir {
                 resolve_relative_to_base(base, p);
             }
+            resolve_relative_to_base(base, &mut cfg.python.python_project_dir);
+            resolve_relative_to_base(base, &mut cfg.python.contract_lock_file);
         }
         Ok(cfg)
     }
