@@ -16,7 +16,10 @@ fi
 cd "$RATTLE_DIR/rattle"
 ./bootstrap.sh
 
-if [ -x "$RATTLE_DIR/rattle/bazel-bin/rattle" ]; then
+if [ -x "$RATTLE_DIR/rattle/build/rattle" ]; then
+  ln -sf "$RATTLE_DIR/rattle/build/rattle" "$HOME/.local/bin/rattle"
+  echo "Linked $HOME/.local/bin/rattle -> $RATTLE_DIR/rattle/build/rattle"
+elif [ -x "$RATTLE_DIR/rattle/bazel-bin/rattle" ]; then
   ln -sf "$RATTLE_DIR/rattle/bazel-bin/rattle" "$HOME/.local/bin/rattle"
-  echo "Linked $HOME/.local/bin/rattle"
+  echo "Linked $HOME/.local/bin/rattle -> $RATTLE_DIR/rattle/bazel-bin/rattle"
 fi
