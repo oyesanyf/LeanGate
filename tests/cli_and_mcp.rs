@@ -712,18 +712,20 @@ fn mcp_stdio_jsonrpc_protocol_and_tools() {
     assert_eq!(list["id"], 3);
     let tools = list["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     for expected in [
         "leangate_verify",
         "leangate_security_scan",
         "leangate_check_hygiene",
         "leangate_audit_axioms",
         "leangate_rattle_verify",
+        "leangate_python_verify",
     ] {
         assert!(names.contains(&expected), "missing tool `{}`", expected);
     }
     assert!(!names.contains(&"leangate_lock_spec"));
     assert!(!names.contains(&"leangate_rattle_lock"));
+    assert!(!names.contains(&"leangate_python_lock"));
     assert!(!names.contains(&"leangate_provision"));
 
     // 4. tools/call leangate_security_scan (id 4)

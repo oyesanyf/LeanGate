@@ -73,6 +73,31 @@ impl Default for RattleConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PythonConfig {
+    pub python_project_dir: PathBuf,
+    pub contract_lock_file: PathBuf,
+    #[serde(default = "default_true")]
+    pub run_pip_audit: bool,
+    #[serde(default = "default_true")]
+    pub require_type_annotations: bool,
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+}
+
+impl Default for PythonConfig {
+    fn default() -> Self {
+        Self {
+            python_project_dir: PathBuf::from("./python_target"),
+            contract_lock_file: PathBuf::from("./python_target/python_contracts.sha256.json"),
+            run_pip_audit: true,
+            require_type_annotations: true,
+            exclude_dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub rust_crate_dir: PathBuf,
     pub lean_project_dir: PathBuf,
@@ -95,6 +120,7 @@ pub struct Config {
     pub run_cargo_audit: bool,
     pub backend: Backend,
     pub rattle: RattleConfig,
+    pub python: PythonConfig,
 }
 
 impl Default for Config {
@@ -116,6 +142,7 @@ impl Default for Config {
             run_cargo_audit: true,
             backend: Backend::Lean4,
             rattle: RattleConfig::default(),
+            python: PythonConfig::default(),
         }
     }
 }

@@ -30,6 +30,7 @@ leangate provision --mode rattle    # base + antt, rattle (long source bootstrap
 # Lock canonical specifications (CLI-only)
 leangate lock-spec --config formal/leangate.json
 leangate rattle-lock --config formal/leangate.json
+leangate python-lock
 
 # Run individual or full fail-closed verification gates
 leangate security --config formal/leangate.json
@@ -37,6 +38,7 @@ leangate hygiene --config formal/leangate.json
 leangate verify --config formal/leangate.json --skip-extract
 leangate verify --config formal/leangate.json --backend both
 leangate rattle --config formal/leangate.json
+leangate python
 
 # Coordinate with AgentOctopus multi-prover coordinator (octopus-formal-verifier)
 cargo run --bin octopus-formal-verifier -- verify-leangate --config formal/leangate.json
@@ -53,3 +55,4 @@ leangate --config formal/leangate.json init-mcp
 - `leangate_check_hygiene`
 - `leangate_audit_axioms` (audits `headline_theorem` and `axiom_audit_file` when configured)
 - `leangate_rattle_verify` (`advisory_research_preview: true`, isolated `XDG_CACHE_HOME` & `ANTT_CACHE_DIR`)
+- `leangate_python_verify` (verifies Python signature/manifest SHA-256 locks, static security hygiene, type annotations, and optional `pip-audit`)

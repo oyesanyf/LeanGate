@@ -3,6 +3,7 @@ mod hygiene;
 mod mcp;
 mod pipeline;
 mod provision;
+mod python;
 mod rattle;
 mod security;
 
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 fn print_usage() {
     eprintln!(
-        "Usage: leangate [options] <lock-spec | security | hygiene | verify | rattle-lock | rattle | provision | mcp | init-mcp | doctor> [options]\n\
+        "Usage: leangate [options] <lock-spec | security | hygiene | verify | rattle-lock | rattle | python-lock | python | provision | mcp | init-mcp | doctor> [options]\n\
          Options:\n\
            --config <path>                Load JSON config file\n\
            --backend <lean4|rattle|both>  Select verification backend for `verify`\n\
@@ -261,6 +262,25 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        "python-lock" => {
+            let manifest = python::lock_python_contracts(&cfg.python)?;
+            let count: usize = manifest.contracts.values().map(Vec::len).sum();
+            println!(
+                "[+] Locked {} Python signature(s) and {} project file(s) -> {}",
+                count,
+                manifest.project_files.len(),
+                manifest.manifest_sha256
+            );
+            Ok(())
+        }
+        "python" => {
+            let report = python::run_python_verification(&cfg.python);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "provision" => {
             let script = default_provision_script_path();
             let report =
@@ -339,6 +359,8 @@ fn main() -> Result<()> {
                 "antt",
                 "bazel",
                 "bazelisk",
+                "python3",
+                "pip-audit",
             ];
             let statuses: Vec<serde_json::Value> =
                 tools.iter().map(|t| tool_status(t)).collect();

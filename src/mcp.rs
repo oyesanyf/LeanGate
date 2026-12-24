@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_integrity};
 use crate::pipeline::{audit_axioms, run_full_verification};
+use crate::python::run_python_verification;
 use crate::rattle::run_rattle_verification;
 use crate::security::scan_rust_security;
 use anyhow::Result;
@@ -111,6 +112,11 @@ fn process_line(cfg: &Config, line: &str) -> Result<Option<Value>> {
                         "name": "leangate_rattle_verify",
                         "description": "Advisory research-preview Rattle/AnTT verification: checks isolated cache, pinned `.rt` contracts + Bazel build files, threat-model hygiene, and external rattle/antt binaries.",
                         "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "leangate_python_verify",
+                        "description": "Verifies Python contract/signature SHA-256 locks, project/dependency manifests, static security hygiene (eval/exec/subprocess/pickle/ctypes/shell=True), type annotations, and optional pip-audit.",
+                        "inputSchema": { "type": "object", "properties": {} }
                     }
                 ]
             }
@@ -179,6 +185,10 @@ fn process_line(cfg: &Config, line: &str) -> Result<Option<Value>> {
                 },
                 "leangate_rattle_verify" => {
                     let report = run_rattle_verification(&cfg.rattle);
+                    (!report.passed, serde_json::to_string_pretty(&report)?)
+                }
+                "leangate_python_verify" => {
+                    let report = run_python_verification(&cfg.python);
                     (!report.passed, serde_json::to_string_pretty(&report)?)
                 }
                 _ => (
@@ -264,14 +274,16 @@ mod tests {
             .unwrap();
         assert!(notif.is_none());
 
-        // tools/list returns all 5 tools without lock-spec or rattle-lock
+        // tools/list returns all 6 tools without lock-spec, rattle-lock, or python-lock
         let list = process_line(&cfg, r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#)
             .unwrap()
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         assert!(tools.iter().any(|t| t["name"] == "leangate_rattle_verify"));
+        assert!(tools.iter().any(|t| t["name"] == "leangate_python_verify"));
         assert!(!tools.iter().any(|t| t["name"] == "leangate_rattle_lock"));
+        assert!(!tools.iter().any(|t| t["name"] == "leangate_python_lock"));
         assert!(!tools.iter().any(|t| t["name"] == "leangate_lock_spec"));
     }
 }
