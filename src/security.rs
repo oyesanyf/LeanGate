@@ -569,4 +569,56 @@ pub fn trick<'a>(s: &'a str) -> (char, u8, &'static str, usize) {
         let _ = fs::remove_dir_all(&empty_dir);
         assert!(empty_res.is_err());
     }
+
+    #[test]
+    fn detects_adversarial_unsafe_primitives_ffi_and_preserves_line_numbers() {
+        let adversarial_cases = [
+            ("std_asm", "pub fn f() { unsafe { std::arch::asm!(\"nop\"); } }\n", "inline assembly"),
+            ("global_asm", "core::arch::global_asm!(\".nop\");\n", "inline assembly"),
+            ("transmute", "pub fn f(x: u32) -> f32 { unsafe { std::mem::transmute(x) } }\n", "memory transmute"),
+            ("transmute_copy", "pub fn f(x: &u32) -> u32 { unsafe { mem::transmute_copy(x) } }\n", "memory transmute"),
+            ("ptr_read", "pub fn f(p: *const u8) -> u8 { unsafe { core::ptr::read(p) } }\n", "unsafe pointer API"),
+            ("from_raw", "use std::sync::Arc;\npub fn f(p: *const u8) -> Arc<u8> { unsafe { Arc::from_raw(p) } }\n", "from_raw"),
+            ("assume_init", "use std::mem::MaybeUninit;\npub fn f() -> u8 { unsafe { MaybeUninit::uninit().assume_init() } }\n", "assume_init"),
+            ("get_unchecked_mut", "pub fn f(s: &mut [u8]) { unsafe { *s.get_unchecked_mut(0) = 1; } }\n", "get_unchecked"),
+            ("tokio_cmd", "pub fn f() { let _ = tokio::process::Command::new(\"sh\"); }\n", "subprocess execution"),
+            ("open_options", "pub fn f() { let _ = std::fs::OpenOptions::new(); }\n", "direct filesystem mutation"),
+            ("env_set_var", "pub fn f() { std::env::set_var(\"K\", \"V\"); }\n", "environment variable access"),
+            ("link_name_attr", "#[link_name = \"evil_sym\"]\nextern \"C\" { fn x(); }\n", "FFI linker/symbol attribute"),
+            ("extern_c_block", "extern \"C\" { fn x(); }\n", "raw FFI boundary"),
+            ("raw_extern_block", "extern { fn x(); }\n", "raw extern block"),
+        ];
+
+        for (tag, code, expected_substr) in adversarial_cases {
+            let dir = make_temp_crate(tag, code);
+            let report = scan_rust_security(&dir, false).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(!report.passed, "expected failure for {}", tag);
+            assert!(
+                report
+                    .static_findings
+                    .iter()
+                    .any(|f| f.contains(expected_substr)),
+                "expected `{}` in findings for `{}`, got {:?}",
+                expected_substr,
+                tag,
+                report.static_findings
+            );
+        }
+
+        // Byte-raw / C-raw strings and nested block comments are lexed cleanly and preserve line numbers
+        let dir = make_temp_crate(
+            "line_nums",
+            "/* outer\n   /* inner unsafe { } */\n   still comment\n*/\nlet _b = br#\"unsafe { } line5\nstill raw line6\"#;\nlet _c = cr#\"Command::new\"#;\nunsafe { }\n",
+        );
+        let report = scan_rust_security(&dir, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!report.passed);
+        assert_eq!(report.static_findings.len(), 1);
+        assert!(
+            report.static_findings[0].contains(":8 -> unsafe block"),
+            "expected exact line 8 in finding, got {:?}",
+            report.static_findings
+        );
+    }
 }

@@ -39,8 +39,11 @@ jobs:
       - name: Setup Rust Stable Toolchain
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
-      - name: Run LeanGate test suite
-        run: cargo test --locked
+      - name: Verify Python 3 availability
+        run: python3 --version
+
+      - name: Run LeanGate test harness
+        run: bash scripts/run_test_harness.sh
 
   windows-compile:
     name: Windows Cargo Check & Release Build
@@ -62,3 +65,6 @@ jobs:
 
       - name: Cargo build release
         run: cargo build --release --locked
+
+      - name: Cargo test target_crate
+        run: cargo test --locked -p target_crate

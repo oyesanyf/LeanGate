@@ -444,4 +444,41 @@ mod tests {
         assert!(parse_cli_args(&s(&["leangate", "provision", "--mode", "nope"])).is_err());
         assert!(parse_cli_args(&s(&["leangate", "provision", "--mode"])).is_err());
     }
+
+    #[test]
+    fn parses_backends_help_python_rattle_and_rejects_extra_positionals() {
+        for (raw, expected) in [
+            ("lean4", Backend::Lean4),
+            ("rattle", Backend::Rattle),
+            ("both", Backend::Both),
+        ] {
+            let parsed = parse_cli_args(&s(&["leangate", "verify", "--backend", raw])).unwrap();
+            assert_eq!(parsed.backend, Some(expected));
+        }
+        assert!(parse_cli_args(&s(&["leangate", "verify", "--backend", "invalid"])).is_err());
+        assert!(parse_cli_args(&s(&["leangate", "verify", "--backend"])).is_err());
+
+        let flags = parse_cli_args(&s(&[
+            "leangate",
+            "verify",
+            "--no-strict-hygiene",
+            "--no-cargo-audit",
+        ]))
+        .unwrap();
+        assert!(flags.no_strict_hygiene);
+        assert!(flags.no_cargo_audit);
+
+        assert!(parse_cli_args(&s(&["leangate", "-h"])).unwrap().show_help);
+        assert!(parse_cli_args(&s(&["leangate", "--help"])).unwrap().show_help);
+        assert_eq!(
+            parse_cli_args(&s(&["leangate", "help"])).unwrap().subcommand,
+            "help"
+        );
+
+        for cmd in ["python", "python-lock", "rattle", "rattle-lock"] {
+            let p = parse_cli_args(&s(&["leangate", cmd])).unwrap();
+            assert_eq!(p.subcommand, cmd);
+            assert!(parse_cli_args(&s(&["leangate", cmd, "extra_arg"])).is_err());
+        }
+    }
 }

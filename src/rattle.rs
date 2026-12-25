@@ -495,6 +495,25 @@ fn to_wsl_path(win_dir: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn collect_rt_files(project_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(project_dir)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(&e.file_name().to_string_lossy()))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("rt") {
+            let rel = rel_posix_path(project_dir, entry.path());
+            if !rel.is_empty() && !rel.starts_with('-') {
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 fn collect_antt_targets(project_dir: &Path) -> Vec<String> {
     let mut targets = Vec::new();
     for entry in WalkDir::new(project_dir)
@@ -514,8 +533,71 @@ fn collect_antt_targets(project_dir: &Path) -> Vec<String> {
     targets
 }
 
+fn derive_rattle_crate_name(rt_rel: &str) -> String {
+    let p = Path::new(rt_rel);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let raw = if matches!(stem, "lib" | "main") {
+        p.parent()
+            .and_then(|par| par.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stem)
+    } else {
+        stem
+    };
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let valid_start = sanitized
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if sanitized.is_empty() || !valid_start || sanitized.chars().all(|c| c == '_') {
+        "rattle_target".to_string()
+    } else {
+        sanitized
+    }
+}
+
+struct TempMirDir(std::path::PathBuf);
+
+impl TempMirDir {
+    fn new() -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "leangate_rattle_mir_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create temp MIR dir {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempMirDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run_rattle_toolchain(cfg: &RattleConfig) -> Result<String> {
     let has_antt_project = cfg.rattle_project_dir.join("antt-project.json").is_file();
+    let rt_files = collect_rt_files(&cfg.rattle_project_dir);
     let antt_targets = collect_antt_targets(&cfg.rattle_project_dir);
 
     if cfg!(windows) && cfg.use_wsl {
@@ -540,30 +622,34 @@ if [ "$antt_state" = "missing" ]; then
   echo "Missing antt binary on WSL2 PATH" >&2
   exit 127
 fi
-export XDG_CACHE_HOME="$2"
-export ANTT_CACHE_DIR="$2/antt"
-mkdir -p "$XDG_CACHE_HOME" "$ANTT_CACHE_DIR"
-cd "$1"
-rattle check
 "#;
-        let r_out = Command::new("wsl")
-            .args(["-e", "sh", "-c", probe_script, "_", &wsl_proj, &cache_dir])
+        let probe_out = Command::new("wsl")
+            .args(["-e", "sh", "-c", probe_script])
             .output()
-            .context("Failed to spawn WSL Rattle/AnTT runner")?;
-        if !r_out.status.success() {
-            let stdout = String::from_utf8_lossy(&r_out.stdout);
-            let stderr = String::from_utf8_lossy(&r_out.stderr);
+            .context("Failed to probe WSL Rattle/AnTT tools")?;
+        if !probe_out.status.success() {
+            let stdout = String::from_utf8_lossy(&probe_out.stdout);
+            let stderr = String::from_utf8_lossy(&probe_out.stderr);
             if stderr.contains("rattle binary missing (task-220 bootstrap pending)") {
                 bail!("{}", stderr.trim());
             }
+            if stderr.contains("Missing antt binary on WSL2 PATH") {
+                bail!("{}", stderr.trim());
+            }
             bail!(
-                "WSL Rattle verification failed (exit {:?}):\n{}\n{}",
-                r_out.status.code(),
+                "WSL Rattle/AnTT probe failed (exit {:?}):\n{}\n{}",
+                probe_out.status.code(),
                 truncate_diag(&stdout),
                 truncate_diag(&stderr)
             );
         }
 
+        if rt_files.is_empty() && antt_targets.is_empty() {
+            bail!(
+                "No .rt or .antt files found in {}",
+                cfg.rattle_project_dir.display()
+            );
+        }
         if !has_antt_project {
             bail!(
                 "antt_project_config_missing: missing antt-project.json in {}",
@@ -575,6 +661,47 @@ rattle check
                 "No .antt specification files found in {}",
                 cfg.rattle_project_dir.display()
             );
+        }
+
+        if !rt_files.is_empty() {
+            let rattle_script = r#"
+set -e
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+export XDG_CACHE_HOME="$2"
+export ANTT_CACHE_DIR="$2/antt"
+mkdir -p "$XDG_CACHE_HOME" "$ANTT_CACHE_DIR"
+tmp_mir_dir=$(mktemp -d /tmp/leangate_rattle_mir_XXXXXX)
+trap 'rm -rf "$tmp_mir_dir"' EXIT
+cd "$1"
+shift 2
+idx=0
+while [ "$#" -ge 2 ]; do
+  crate_name="$1"
+  rt_rel="$2"
+  shift 2
+  rattle mir --crate-name "$crate_name" --output "$tmp_mir_dir/${idx}_${crate_name}.mir" "$rt_rel"
+  idx=$((idx + 1))
+done
+"#;
+            let mut wsl_cmd = Command::new("wsl");
+            wsl_cmd.args(["-e", "sh", "-c", rattle_script, "_", &wsl_proj, &cache_dir]);
+            for rt_rel in &rt_files {
+                let crate_name = derive_rattle_crate_name(rt_rel);
+                wsl_cmd.arg(crate_name).arg(rt_rel);
+            }
+            let r_out = wsl_cmd
+                .output()
+                .context("Failed to spawn WSL `rattle mir` runner")?;
+            if !r_out.status.success() {
+                let stdout = String::from_utf8_lossy(&r_out.stdout);
+                let stderr = String::from_utf8_lossy(&r_out.stderr);
+                bail!(
+                    "WSL Rattle verification failed (exit {:?}):\n{}\n{}",
+                    r_out.status.code(),
+                    truncate_diag(&stdout),
+                    truncate_diag(&stderr)
+                );
+            }
         }
 
         for target in &antt_targets {
@@ -629,31 +756,12 @@ exec antt check --no-cache "$3"
         "Missing `antt` binary on PATH. Install antt alongside rattle on Linux CI or enable `rattle.use_wsl = true`.",
     )?;
 
-    let cache_root = match &cfg.isolated_cache_dir {
-        Some(d) => d.clone(),
-        None => std::env::temp_dir().join(format!("leangate_rattle_cache_{}", std::process::id())),
-    };
-    let antt_cache = cache_root.join("antt");
-    fs::create_dir_all(&cache_root)?;
-    fs::create_dir_all(&antt_cache)?;
-
-    let mut rattle_cmd = Command::new(&rattle_bin);
-    rattle_cmd
-        .arg("check")
-        .env("PATH", child_path_with_tool(&rattle_bin))
-        .env("XDG_CACHE_HOME", &cache_root)
-        .env("ANTT_CACHE_DIR", &antt_cache)
-        .current_dir(&cfg.rattle_project_dir);
-    let r_out = rattle_cmd.output().context("Failed to spawn `rattle check`")?;
-    if !r_out.status.success() {
+    if rt_files.is_empty() && antt_targets.is_empty() {
         bail!(
-            "`rattle check` failed (exit {:?}):\n{}\n{}",
-            r_out.status.code(),
-            truncate_diag(&String::from_utf8_lossy(&r_out.stdout)),
-            truncate_diag(&String::from_utf8_lossy(&r_out.stderr))
+            "No .rt or .antt files found in {}",
+            cfg.rattle_project_dir.display()
         );
     }
-
     if !has_antt_project {
         bail!(
             "antt_project_config_missing: missing antt-project.json in {}",
@@ -665,6 +773,44 @@ exec antt check --no-cache "$3"
             "No .antt specification files found in {}",
             cfg.rattle_project_dir.display()
         );
+    }
+
+    let cache_root = match &cfg.isolated_cache_dir {
+        Some(d) => d.clone(),
+        None => std::env::temp_dir().join(format!("leangate_rattle_cache_{}", std::process::id())),
+    };
+    let antt_cache = cache_root.join("antt");
+    fs::create_dir_all(&cache_root)?;
+    fs::create_dir_all(&antt_cache)?;
+
+    if !rt_files.is_empty() {
+        let tmp_mir_dir = TempMirDir::new()?;
+        for (idx, rt_rel) in rt_files.iter().enumerate() {
+            let crate_name = derive_rattle_crate_name(rt_rel);
+            let mir_out = tmp_mir_dir
+                .path()
+                .join(format!("{}_{}.mir", idx, crate_name));
+            let mut rattle_cmd = Command::new(&rattle_bin);
+            rattle_cmd
+                .args(["mir", "--crate-name", &crate_name, "--output"])
+                .arg(&mir_out)
+                .arg(rt_rel)
+                .env("PATH", child_path_with_tool(&rattle_bin))
+                .env("XDG_CACHE_HOME", &cache_root)
+                .env("ANTT_CACHE_DIR", &antt_cache)
+                .current_dir(&cfg.rattle_project_dir);
+            let r_out = rattle_cmd.output().context("Failed to spawn `rattle mir`")?;
+            if !r_out.status.success() {
+                bail!(
+                    "`rattle mir --crate-name {} {}` failed (exit {:?}):\n{}\n{}",
+                    crate_name,
+                    rt_rel,
+                    r_out.status.code(),
+                    truncate_diag(&String::from_utf8_lossy(&r_out.stdout)),
+                    truncate_diag(&String::from_utf8_lossy(&r_out.stderr))
+                );
+            }
+        }
     }
 
     for target in &antt_targets {
@@ -933,5 +1079,127 @@ pub fn at(index: usize, len: usize) -> usize
             assert!(report.advisory_research_preview);
             assert_eq!(report.stage_reached, "cache_isolation");
         }
+    }
+
+    #[test]
+    fn detects_adversarial_rt_constructs_and_policy_flags() {
+        // todo!, unimplemented!, panic!, std::process::Command
+        for (tag, code, expected) in [
+            ("todo_macro", "#[total]\npub fn f() { todo!(); }\n", "abort/panic"),
+            ("unimpl_macro", "#[total]\npub fn f() { unimplemented!(); }\n", "abort/panic"),
+            ("panic_macro", "#[total]\npub fn f() { panic!(\"boom\"); }\n", "abort/panic"),
+            ("std_cmd", "#[total]\npub fn f() { let _ = std::process::Command::new(\"sh\"); }\n", "subprocess execution"),
+        ] {
+            let dir = make_temp_rattle_dir(tag);
+            fs::write(dir.join("policy.rt"), code).unwrap();
+            let cfg = RattleConfig {
+                rattle_project_dir: dir.clone(),
+                require_total: true,
+                allow_unsafe: false,
+                ..RattleConfig::default()
+            };
+            let findings = scan_rattle_hygiene(&cfg).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                findings.iter().any(|f| f.contains(expected)),
+                "expected `{}` for `{}`, got {:?}",
+                expected,
+                tag,
+                findings
+            );
+        }
+
+        // allow_unsafe: true vs false, require_total: false vs true, #[total] >3 lines above pub fn
+        let dir = make_temp_rattle_dir("policy_flags");
+        fs::write(
+            dir.join("policy.rt"),
+            "#[total]\n// line 1\n// line 2\n// line 3\n// line 4\npub fn spaced_total(x: u32) -> u32 {\n    unsafe { x }\n}\n",
+        )
+        .unwrap();
+
+        let strict_cfg = RattleConfig {
+            rattle_project_dir: dir.clone(),
+            require_total: true,
+            allow_unsafe: false,
+            ..RattleConfig::default()
+        };
+        let strict_findings = scan_rattle_hygiene(&strict_cfg).unwrap();
+        assert!(strict_findings.iter().any(|f| f.contains("missing `#[total]`")));
+        assert!(strict_findings.iter().any(|f| f.contains("unsafe block")));
+
+        let permissive_cfg = RattleConfig {
+            rattle_project_dir: dir.clone(),
+            require_total: false,
+            allow_unsafe: true,
+            ..RattleConfig::default()
+        };
+        let permissive_findings = scan_rattle_hygiene(&permissive_cfg).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            permissive_findings.is_empty(),
+            "expected no findings with require_total=false and allow_unsafe=true, got {:?}",
+            permissive_findings
+        );
+    }
+
+    #[test]
+    fn extracts_generic_rt_contracts_and_ignores_build_artifacts_and_flags_antt() {
+        let generic_src = r#"
+#[total]
+pub fn clamp_val<T>(val: T, limit: T) -> T
+    requires { if (val == limit) { true } else { true } }
+    ensures { result == val }
+{
+    val
+}
+"#;
+        let contracts = extract_rattle_contracts(generic_src);
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts[0].fn_name, "clamp_val");
+        assert!(contracts[0].is_total);
+        assert_eq!(contracts[0].clauses.len(), 2);
+
+        let dir = make_temp_rattle_dir("ignore_and_antt");
+        for ignored in ["target", ".git", ".lake", "bazel-bin"] {
+            fs::create_dir_all(dir.join(ignored)).unwrap();
+            fs::write(
+                dir.join(ignored).join("ignored.rt"),
+                "#[total]\npub fn evil() -> u32 requires { true } { 0 }\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src").join("lib.rt"),
+            "#[total]\npub fn ok() -> u32 requires { true } { 1 }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("a.antt"), "def s1 : Nat := sorry\n").unwrap();
+        fs::write(dir.join("b.antt"), "def s2 : Nat := unsafe\n").unwrap();
+        fs::write(dir.join("c.antt"), "def s3 : Nat := todo\n").unwrap();
+
+        let (manifest, rt_count) = build_lock_manifest(&dir).unwrap();
+        assert_eq!(rt_count, 1);
+        assert!(manifest.contracts.contains_key("src/lib.rt"));
+        assert!(!manifest.contracts.keys().any(|k| {
+            k.contains("target") || k.contains(".git") || k.contains(".lake") || k.contains("bazel-bin")
+        }));
+
+        let rt_files = collect_rt_files(&dir);
+        assert_eq!(rt_files, vec!["src/lib.rt".to_string()]);
+        assert_eq!(derive_rattle_crate_name("src/lib.rt"), "src");
+        assert_eq!(derive_rattle_crate_name("pkg/main.rt"), "pkg");
+        assert_eq!(derive_rattle_crate_name("my-policy.rt"), "my_policy");
+        assert_eq!(derive_rattle_crate_name("123.rt"), "rattle_target");
+
+        let cfg = RattleConfig {
+            rattle_project_dir: dir.clone(),
+            ..RattleConfig::default()
+        };
+        let antt_findings = scan_rattle_hygiene(&cfg).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(antt_findings.iter().any(|f| f.contains("a.antt") && f.contains("sorry")));
+        assert!(antt_findings.iter().any(|f| f.contains("b.antt") && f.contains("unsafe")));
+        assert!(antt_findings.iter().any(|f| f.contains("c.antt") && f.contains("todo")));
     }
 }

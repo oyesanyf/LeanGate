@@ -591,4 +591,93 @@ theorem ok : True := trivial
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn constant_time_eq_checks_all_bytes_and_lengths() {
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"abcdef", b"xbcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdex"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"", b"a"));
+    }
+
+    #[test]
+    fn strip_lean_handles_unclosed_eof_nested_interp_multihash_and_primes() {
+        // Unclosed block comment and string at EOF must not panic
+        let unclosed_comment = "theorem a : True := trivial\n/- unclosed comment";
+        let stripped_c = strip_lean_comments_and_strings(unclosed_comment);
+        assert!(stripped_c.contains("theorem a : True := trivial"));
+
+        let unclosed_str = "def s := \"unclosed at eof";
+        let stripped_s = strip_lean_comments_and_strings(unclosed_str);
+        assert!(stripped_s.contains("def s := "));
+
+        // Nested comments /- /- -/ -/
+        let nested = "/- outer /- inner sorry -/ still comment admit -/\ntheorem ok : True := trivial\n";
+        let stripped_n = strip_lean_comments_and_strings(nested);
+        assert!(!stripped_n.contains("sorry"));
+        assert!(!stripped_n.contains("admit"));
+        assert!(stripped_n.contains("theorem ok"));
+
+        // Nested braces { { } } inside interpolated string s!"..."
+        let dir_clean = make_temp_dir("interp_nested_clean");
+        fs::write(
+            dir_clean.join("Clean.lean"),
+            "def msg (a : Nat) : String := s!\"x = {let y := { val := a }; y.val} sorry\"\ntheorem ok (x' h' : Nat) : x' = x' := rfl\ndef c1 : Char := '\\''\ndef c2 : Char := '\\u0027'\ndef r3 := r###\"sorry admit \"# \"##\"###\n",
+        )
+        .unwrap();
+        assert_eq!(check_forbidden_tokens(&dir_clean, true).unwrap(), 1);
+        let _ = fs::remove_dir_all(&dir_clean);
+
+        // Nested brace inside s!"..." containing real sorry must fail
+        let dir_bad = make_temp_dir("interp_nested_bad");
+        fs::write(
+            dir_bad.join("Bad.lean"),
+            "def msg : String := s!\"x = {let _ := (by sorry : True); 1}\"\n",
+        )
+        .unwrap();
+        assert!(check_forbidden_tokens(&dir_bad, true).is_err());
+        let _ = fs::remove_dir_all(&dir_bad);
+    }
+
+    #[test]
+    fn non_strict_hygiene_allows_extra_tokens_but_still_blocks_core_unsoundness() {
+        for allowed_non_strict in [
+            "unsafe def boom : Nat := 0\n",
+            "@[implemented_by foo] def bar := 1\n",
+            "@[extern \"c_fn\"] opaque foo : Nat\n",
+            "partial def loop : Nat := loop\n",
+        ] {
+            let dir = make_temp_dir("nonstrict_ok");
+            fs::write(dir.join("Ok.lean"), allowed_non_strict).unwrap();
+            let res = check_forbidden_tokens_with_excludes(&dir, false, &[]);
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                res.is_ok(),
+                "expected strict=false to allow `{}`",
+                allowed_non_strict.trim()
+            );
+        }
+
+        for always_blocked in [
+            "theorem a : True := by sorry\n",
+            "theorem a : True := by admit\n",
+            "theorem a : 1 = 1 := by native_decide\n",
+            "def x := sorryAx\n",
+            "theorem a : True := Lean.ofReduceBool\n",
+            "def x := Lean.trustCompiler\n",
+            "axiom cheat : False\n",
+        ] {
+            let dir = make_temp_dir("nonstrict_fail");
+            fs::write(dir.join("Bad.lean"), always_blocked).unwrap();
+            let res = check_forbidden_tokens_with_excludes(&dir, false, &[]);
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                res.is_err(),
+                "expected strict=false to STILL reject `{}`",
+                always_blocked.trim()
+            );
+        }
+    }
 }

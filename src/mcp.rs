@@ -286,4 +286,125 @@ mod tests {
         assert!(!tools.iter().any(|t| t["name"] == "leangate_python_lock"));
         assert!(!tools.iter().any(|t| t["name"] == "leangate_lock_spec"));
     }
+
+    #[test]
+    fn handles_blank_lines_unknown_methods_and_tool_call_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let missing_root = std::env::temp_dir().join(format!("leangate_mcp_test_{}", nanos));
+
+        let mut cfg = Config::default();
+        cfg.rust_crate_dir = missing_root.join("missing_rust");
+        cfg.lean_project_dir = missing_root.join("missing_lean");
+        cfg.spec_file = missing_root.join("missing_Spec.lean");
+        cfg.spec_hash_file = missing_root.join("missing_Spec.lean.sha256");
+        cfg.theorem_module = "Bad\nModule".to_string();
+        cfg.rattle.rattle_project_dir = missing_root.join("missing_rattle");
+        cfg.rattle.contract_lock_file = missing_root.join("missing_rattle/contracts.sha256.json");
+        cfg.python.python_project_dir = missing_root.join("missing_py");
+        cfg.python.contract_lock_file = missing_root.join("missing_py/python_contracts.sha256.json");
+
+        // Blank / whitespace lines yield Ok(None)
+        assert!(process_line(&cfg, "").unwrap().is_none());
+        assert!(process_line(&cfg, "   \t  ").unwrap().is_none());
+
+        // Unknown method yields -32601
+        let unknown_method = process_line(&cfg, r#"{"jsonrpc":"2.0","id":11,"method":"tools/nope"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unknown_method["error"]["code"], -32601);
+
+        // leangate_rattle_verify fails closed with advisory_research_preview
+        let rattle_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"leangate_rattle_verify","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rattle_resp["result"]["isError"], true);
+        let rattle_payload: Value =
+            serde_json::from_str(rattle_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(rattle_payload["advisory_research_preview"], true);
+        assert_eq!(rattle_payload["stage_reached"], "contract_lock");
+
+        // leangate_python_verify fails closed on missing lock
+        let py_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"leangate_python_verify","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(py_resp["result"]["isError"], true);
+        let py_payload: Value =
+            serde_json::from_str(py_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(py_payload["stage_reached"], "python_contract_lock");
+
+        // leangate_check_hygiene error path
+        let hyg_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"leangate_check_hygiene","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hyg_resp["result"]["isError"], true);
+        let hyg_payload: Value =
+            serde_json::from_str(hyg_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(hyg_payload["ok"], false);
+
+        // leangate_security_scan error path
+        let sec_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"leangate_security_scan","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sec_resp["result"]["isError"], true);
+        let sec_payload: Value =
+            serde_json::from_str(sec_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sec_payload["ok"], false);
+
+        // leangate_audit_axioms error path
+        let audit_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"leangate_audit_axioms","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(audit_resp["result"]["isError"], true);
+        let audit_payload: Value =
+            serde_json::from_str(audit_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(audit_payload["ok"], false);
+
+        // leangate_verify argument precedence: cfg.skip_extract || arg_skip_extract
+        let ver_arg_true = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"leangate_verify","arguments":{"skip_extract":true}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let p1: Value =
+            serde_json::from_str(ver_arg_true["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(p1["extraction_skipped"], true);
+
+        let mut cfg_skip = cfg.clone();
+        cfg_skip.skip_extract = true;
+        let ver_cfg_true = process_line(
+            &cfg_skip,
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"leangate_verify","arguments":{"skip_extract":false}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let p2: Value =
+            serde_json::from_str(ver_cfg_true["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(p2["extraction_skipped"], true);
+    }
 }

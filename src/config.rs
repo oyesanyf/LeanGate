@@ -437,4 +437,49 @@ mod tests {
             Some(dir.join("./.cache_isolated"))
         );
     }
+
+    #[test]
+    fn backend_parse_handles_aliases_case_whitespace_and_rejects_invalid() {
+        assert_eq!(Backend::parse("lean").unwrap(), Backend::Lean4);
+        assert_eq!(Backend::parse("lean4").unwrap(), Backend::Lean4);
+        assert_eq!(Backend::parse("  LEAN4 \t").unwrap(), Backend::Lean4);
+        assert_eq!(Backend::parse("rattle").unwrap(), Backend::Rattle);
+        assert_eq!(Backend::parse("ANTT").unwrap(), Backend::Rattle);
+        assert_eq!(Backend::parse("both").unwrap(), Backend::Both);
+        assert_eq!(Backend::parse(" All ").unwrap(), Backend::Both);
+
+        for bad in ["", "   ", "coq", "lean3", "rattle+lean4"] {
+            assert!(
+                Backend::parse(bad).is_err(),
+                "expected Backend::parse({:?}) to fail",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn config_defaults_are_fail_closed() {
+        let cfg = Config::default();
+        assert!(cfg.strict_hygiene);
+        assert!(cfg.run_cargo_audit);
+        assert_eq!(cfg.backend, Backend::Lean4);
+        assert!(cfg.rattle.advisory_research_preview);
+        assert!(cfg.rattle.require_total);
+        assert!(!cfg.rattle.allow_unsafe);
+        assert!(cfg.python.run_pip_audit);
+        assert!(cfg.python.require_type_annotations);
+    }
+
+    #[test]
+    fn resolve_tool_finds_existing_without_mutating_path_and_returns_none_for_missing() {
+        let path_before = env::var_os("PATH");
+        let found = resolve_tool("cargo");
+        assert!(found.is_some(), "expected `cargo` to resolve on PATH");
+        assert!(found.unwrap().is_file());
+        assert_eq!(
+            resolve_tool("leangate_nonexistent_tool_xyz_999"),
+            None
+        );
+        assert_eq!(env::var_os("PATH"), path_before);
+    }
 }

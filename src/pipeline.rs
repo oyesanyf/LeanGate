@@ -354,7 +354,7 @@ pub fn extract_and_translate(cfg: &Config) -> Result<()> {
 
     let mut charon = Command::new(&charon_bin);
     charon
-        .args(["cargo", "--preset=aeneas", "--dest"])
+        .args(["cargo", "--preset=aeneas", "--dest-file"])
         .arg(&cfg.llbc_output)
         .env("PATH", child_path_with_tool(&charon_bin))
         .current_dir(&cfg.rust_crate_dir);
@@ -833,5 +833,56 @@ mod tests {
                 wsl
             );
         }
+    }
+
+    #[test]
+    fn truncate_diag_preserves_utf8_boundaries() {
+        let mut s = "a".repeat(MAX_DIAG_CHARS - 1);
+        s.push('→');
+        s.push_str("tail");
+        let truncated = truncate_diag(&s);
+        assert!(truncated.ends_with("\n...[truncated]"));
+        assert!(truncated.contains('→'));
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+
+        let exact = "é".repeat(MAX_DIAG_CHARS);
+        assert_eq!(truncate_diag(&exact), exact);
+    }
+
+    #[test]
+    fn parse_and_check_axioms_handles_sorry_unexpected_and_empty_list() {
+        let empty_list = "'Target.main_invariant' depends on axioms: []\n";
+        assert!(parse_and_check_axioms(empty_list, "Target.main_invariant")
+            .unwrap()
+            .is_empty());
+
+        let uses_sorry = "declaration uses 'sorry'\n'Target.main_invariant' depends on axioms: [propext]\n";
+        assert!(parse_and_check_axioms(uses_sorry, "Target.main_invariant").is_err());
+
+        let unexpected_fmt = "Lean failed to elaborate theorem\n";
+        assert!(parse_and_check_axioms(unexpected_fmt, "Target.main_invariant").is_err());
+    }
+
+    #[test]
+    fn run_full_verification_rattle_backend_returns_advisory_report() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let missing_dir = std::env::temp_dir().join(format!("leangate_pipe_rattle_{}", nanos));
+        let mut cfg = Config {
+            backend: Backend::Rattle,
+            ..Config::default()
+        };
+        cfg.rattle.rattle_project_dir = missing_dir.clone();
+        cfg.rattle.contract_lock_file = missing_dir.join("contracts.sha256.json");
+
+        let report = run_full_verification(&cfg, true);
+        assert!(!report.verified);
+        assert_eq!(report.backend, "rattle");
+        assert_eq!(report.stage_reached, "contract_lock");
+        let rr = report.rattle_report.expect("rattle_report must be present");
+        assert!(rr.advisory_research_preview);
+        assert!(!rr.passed);
     }
 }
