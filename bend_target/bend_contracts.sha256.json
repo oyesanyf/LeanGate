@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "laws_file": "LAWS.bend",
+  "laws_sha256": "a95d347b80571e386ab1c1141ac347f7505a483e9da852d943e46f057d26945e",
+  "laws": [
+    {
+      "name": "id_nat",
+      "signature_sha256": "2c6868f6ad52ccd39a8351352067d91b6881e017e64414b219bec7fcf41e1d27",
+      "signature_norm": "law id_nat: for x: Nat {x == x : Nat}"
+    },
+    {
+      "name": "add_zero",
+      "signature_sha256": "6fc7775ecb9069860f9734894fb3591b9ccb1247dc59de8bb3bd11cbbdfa2468",
+      "signature_norm": "law add_zero: for x: Nat {Nat.add(x, 0n) == x : Nat}"
+    }
+  ],
+  "kernel_files": {},
+  "manifest_sha256": "bedd34bdf6e17deeef0c64114439a2768dbd2f05328a5358c7fbb1f6455c877b"
+}

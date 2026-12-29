@@ -1,3 +1,4 @@
+use crate::bend::run_bend_verification;
 use crate::config::Config;
 use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_integrity};
 use crate::pipeline::{audit_axioms, run_full_verification};
@@ -117,6 +118,11 @@ fn process_line(cfg: &Config, line: &str) -> Result<Option<Value>> {
                         "name": "leangate_python_verify",
                         "description": "Verifies Python contract/signature SHA-256 locks, project/dependency manifests, static security hygiene (eval/exec/subprocess/pickle/ctypes/shell=True), type annotations, and optional pip-audit.",
                         "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "leangate_bend_verify",
+                        "description": "Verifies Bend 2 proofs: enforces bunfig.toml/.env isolation, pinned LAWS.bend and BendTT Lean kernel SHA-256 locks, @unsafe / def f?(..) / escape-hatch hygiene, and external `bend --verdict`.",
+                        "inputSchema": { "type": "object", "properties": {} }
                     }
                 ]
             }
@@ -189,6 +195,10 @@ fn process_line(cfg: &Config, line: &str) -> Result<Option<Value>> {
                 }
                 "leangate_python_verify" => {
                     let report = run_python_verification(&cfg.python);
+                    (!report.passed, serde_json::to_string_pretty(&report)?)
+                }
+                "leangate_bend_verify" => {
+                    let report = run_bend_verification(&cfg.bend);
                     (!report.passed, serde_json::to_string_pretty(&report)?)
                 }
                 _ => (
@@ -274,16 +284,18 @@ mod tests {
             .unwrap();
         assert!(notif.is_none());
 
-        // tools/list returns all 6 tools without lock-spec, rattle-lock, or python-lock
+        // tools/list returns all 7 tools without lock-spec, rattle-lock, python-lock, or bend-lock
         let list = process_line(&cfg, r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#)
             .unwrap()
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         assert!(tools.iter().any(|t| t["name"] == "leangate_rattle_verify"));
         assert!(tools.iter().any(|t| t["name"] == "leangate_python_verify"));
+        assert!(tools.iter().any(|t| t["name"] == "leangate_bend_verify"));
         assert!(!tools.iter().any(|t| t["name"] == "leangate_rattle_lock"));
         assert!(!tools.iter().any(|t| t["name"] == "leangate_python_lock"));
+        assert!(!tools.iter().any(|t| t["name"] == "leangate_bend_lock"));
         assert!(!tools.iter().any(|t| t["name"] == "leangate_lock_spec"));
     }
 
@@ -305,6 +317,10 @@ mod tests {
         cfg.rattle.contract_lock_file = missing_root.join("missing_rattle/contracts.sha256.json");
         cfg.python.python_project_dir = missing_root.join("missing_py");
         cfg.python.contract_lock_file = missing_root.join("missing_py/python_contracts.sha256.json");
+        cfg.bend.bend_project_dir = missing_root.join("missing_bend");
+        cfg.bend.laws_file = missing_root.join("missing_bend/LAWS.bend");
+        cfg.bend.proof_file = missing_root.join("missing_bend/PROOF.bend");
+        cfg.bend.contract_lock_file = missing_root.join("missing_bend/bend_contracts.sha256.json");
 
         // Blank / whitespace lines yield Ok(None)
         assert!(process_line(&cfg, "").unwrap().is_none());
@@ -342,6 +358,19 @@ mod tests {
             serde_json::from_str(py_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(py_payload["stage_reached"], "python_contract_lock");
+
+        // leangate_bend_verify fails closed on missing project/env isolation
+        let bend_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"leangate_bend_verify","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bend_resp["result"]["isError"], true);
+        let bend_payload: Value =
+            serde_json::from_str(bend_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(bend_payload["stage_reached"], "bend_env_isolation");
 
         // leangate_check_hygiene error path
         let hyg_resp = process_line(

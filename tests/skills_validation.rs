@@ -147,8 +147,8 @@ fn parse_valid_mcp_tools_from_mcp_rs() -> BTreeSet<String> {
 
     assert_eq!(
         tools.len(),
-        6,
-        "expected 6 MCP tools in src/mcp.rs tools/list, got {:?}",
+        7,
+        "expected 7 MCP tools in src/mcp.rs tools/list, got {:?}",
         tools
     );
     tools
@@ -240,7 +240,7 @@ fn extract_subcommand_flag_aware(tokens: &[String]) -> Result<String, String> {
                 };
                 if !matches!(
                     val.to_ascii_lowercase().as_str(),
-                    "base" | "aeneas" | "charon" | "rattle" | "antt" | "all"
+                    "base" | "aeneas" | "charon" | "rattle" | "antt" | "bend" | "bend2" | "all"
                 ) {
                     return Err(format!("invalid `--mode` value `{}`", val));
                 }
@@ -361,6 +361,7 @@ fn all_skills_have_valid_frontmatter_clean_encoding_and_accurate_cli_mcp_refs() 
 
     let expected_skill_dirs = [
         "leangate",
+        "leangate-bend-verify",
         "leangate-mcp-and-provision",
         "leangate-python-rattle-verify",
         "leangate-rust-lean-verify",
@@ -454,6 +455,8 @@ fn all_skills_have_valid_frontmatter_clean_encoding_and_accurate_cli_mcp_refs() 
         "rattle",
         "python-lock",
         "python",
+        "bend-lock",
+        "bend",
         "provision",
         "mcp",
         "init-mcp",

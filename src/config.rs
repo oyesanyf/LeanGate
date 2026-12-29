@@ -98,6 +98,45 @@ impl Default for PythonConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct BendConfig {
+    pub enabled: bool,
+    pub bend_project_dir: PathBuf,
+    pub laws_file: PathBuf,
+    pub proof_file: PathBuf,
+    pub contract_lock_file: PathBuf,
+    pub use_wsl: bool,
+    #[serde(default = "default_true")]
+    pub require_verdict: bool,
+    #[serde(default)]
+    pub allow_unsafe: bool,
+    #[serde(default = "default_true")]
+    pub forbid_holes: bool,
+    #[serde(default = "default_true")]
+    pub isolate_bun_env: bool,
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+}
+
+impl Default for BendConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bend_project_dir: PathBuf::from("./bend_target"),
+            laws_file: PathBuf::from("./bend_target/LAWS.bend"),
+            proof_file: PathBuf::from("./bend_target/PROOF.bend"),
+            contract_lock_file: PathBuf::from("./bend_target/bend_contracts.sha256.json"),
+            use_wsl: false,
+            require_verdict: true,
+            allow_unsafe: false,
+            forbid_holes: true,
+            isolate_bun_env: true,
+            exclude_dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub rust_crate_dir: PathBuf,
     pub lean_project_dir: PathBuf,
@@ -121,6 +160,7 @@ pub struct Config {
     pub backend: Backend,
     pub rattle: RattleConfig,
     pub python: PythonConfig,
+    pub bend: BendConfig,
 }
 
 impl Default for Config {
@@ -143,6 +183,7 @@ impl Default for Config {
             backend: Backend::Lean4,
             rattle: RattleConfig::default(),
             python: PythonConfig::default(),
+            bend: BendConfig::default(),
         }
     }
 }
@@ -178,6 +219,10 @@ impl Config {
             }
             resolve_relative_to_base(base, &mut cfg.python.python_project_dir);
             resolve_relative_to_base(base, &mut cfg.python.contract_lock_file);
+            resolve_relative_to_base(base, &mut cfg.bend.bend_project_dir);
+            resolve_relative_to_base(base, &mut cfg.bend.laws_file);
+            resolve_relative_to_base(base, &mut cfg.bend.proof_file);
+            resolve_relative_to_base(base, &mut cfg.bend.contract_lock_file);
         }
         Ok(cfg)
     }
@@ -281,7 +326,11 @@ pub fn resolve_tool(name: &str) -> Option<PathBuf> {
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from)?;
 
-    for extra_dir in [home.join(".elan").join("bin"), home.join(".cargo").join("bin")] {
+    for extra_dir in [
+        home.join(".elan").join("bin"),
+        home.join(".cargo").join("bin"),
+        home.join(".bend").join("bin"),
+    ] {
         for cand in &candidates {
             let p = extra_dir.join(cand);
             if p.is_file() {
@@ -468,6 +517,10 @@ mod tests {
         assert!(!cfg.rattle.allow_unsafe);
         assert!(cfg.python.run_pip_audit);
         assert!(cfg.python.require_type_annotations);
+        assert!(cfg.bend.require_verdict);
+        assert!(!cfg.bend.allow_unsafe);
+        assert!(cfg.bend.forbid_holes);
+        assert!(cfg.bend.isolate_bun_env);
     }
 
     #[test]

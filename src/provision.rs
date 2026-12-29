@@ -18,6 +18,7 @@ pub const KNOWN_PROVISION_TOOLS: &[&str] = &[
     "aeneas",
     "antt",
     "rattle",
+    "bend",
     "elan",
     "lake",
     "lean",
@@ -30,6 +31,7 @@ pub enum ProvisionMode {
     Base,
     Aeneas,
     Rattle,
+    Bend,
     #[default]
     All,
 }
@@ -40,9 +42,10 @@ impl ProvisionMode {
             "base" => Ok(Self::Base),
             "aeneas" | "charon" => Ok(Self::Aeneas),
             "rattle" | "antt" => Ok(Self::Rattle),
+            "bend" | "bend2" => Ok(Self::Bend),
             "all" => Ok(Self::All),
             other => bail!(
-                "Invalid provision mode `{}`. Expected one of: base, aeneas, rattle, all",
+                "Invalid provision mode `{}`. Expected one of: base, aeneas, rattle, bend, all",
                 other
             ),
         }
@@ -53,6 +56,7 @@ impl ProvisionMode {
             Self::Base => "--base",
             Self::Aeneas => "--aeneas",
             Self::Rattle => "--rattle",
+            Self::Bend => "--bend",
             Self::All => "--all",
         }
     }
@@ -62,6 +66,7 @@ impl ProvisionMode {
             Self::Base => vec!["bazelisk", "bazel", "cargo-audit"],
             Self::Aeneas => vec!["bazelisk", "bazel", "cargo-audit", "charon", "aeneas"],
             Self::Rattle => vec!["bazelisk", "bazel", "cargo-audit", "antt", "rattle"],
+            Self::Bend => vec!["bend"],
             Self::All => vec![
                 "bazelisk",
                 "bazel",
@@ -70,6 +75,7 @@ impl ProvisionMode {
                 "aeneas",
                 "antt",
                 "rattle",
+                "bend",
             ],
         }
     }
@@ -285,6 +291,8 @@ mod tests {
         assert_eq!(ProvisionMode::parse("charon").unwrap(), ProvisionMode::Aeneas);
         assert_eq!(ProvisionMode::parse("rattle").unwrap(), ProvisionMode::Rattle);
         assert_eq!(ProvisionMode::parse("antt").unwrap(), ProvisionMode::Rattle);
+        assert_eq!(ProvisionMode::parse("bend").unwrap(), ProvisionMode::Bend);
+        assert_eq!(ProvisionMode::parse("bend2").unwrap(), ProvisionMode::Bend);
         assert_eq!(ProvisionMode::parse("all").unwrap(), ProvisionMode::All);
         assert!(ProvisionMode::parse("evil;rm").is_err());
     }
@@ -311,6 +319,7 @@ mod tests {
         assert!(report.plan.tools_requested.contains(&"bazel".to_string()));
         assert!(report.plan.tools_requested.contains(&"bazelisk".to_string()));
         assert!(report.plan.tools_requested.contains(&"cargo-audit".to_string()));
+        assert!(report.plan.tools_requested.contains(&"bend".to_string()));
         assert!(report
             .plan
             .notes
@@ -349,6 +358,7 @@ mod tests {
             "aeneas",
             "antt",
             "bootstrap.sh",
+            "install_bend",
         ] {
             assert!(
                 EMBEDDED_PROVISION_SCRIPT.contains(needle),

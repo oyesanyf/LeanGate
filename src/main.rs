@@ -1,3 +1,4 @@
+mod bend;
 mod config;
 mod hygiene;
 mod mcp;
@@ -18,16 +19,16 @@ use std::time::{Duration, Instant};
 
 fn print_usage() {
     eprintln!(
-        "Usage: leangate [options] <lock-spec | security | hygiene | verify | rattle-lock | rattle | python-lock | python | provision | mcp | init-mcp | doctor> [options]\n\
+        "Usage: leangate [options] <lock-spec | security | hygiene | verify | rattle-lock | rattle | python-lock | python | bend-lock | bend | provision | mcp | init-mcp | doctor> [options]\n\
          Options:\n\
-           --config <path>                Load JSON config file\n\
-           --backend <lean4|rattle|both>  Select verification backend for `verify`\n\
-           --mode <base|aeneas|rattle|all> Select tool group for `provision`\n\
-           --dry-run                      (provision) Print plan without installing\n\
-           --skip-extract                 (verify) Skip Charon/Aeneas extraction stage\n\
-           --no-cargo-audit               Skip cargo-audit invocation during security gate\n\
-           --no-strict-hygiene            Disable extra unsafe/partial/extern Lean checks\n\
-           -h, --help                     Show this help message"
+           --config <path>                      Load JSON config file\n\
+           --backend <lean4|rattle|both>        Select verification backend for `verify`\n\
+           --mode <base|aeneas|rattle|bend|all> Select tool group for `provision`\n\
+           --dry-run                            (provision) Print plan without installing\n\
+           --skip-extract                       (verify) Skip Charon/Aeneas extraction stage\n\
+           --no-cargo-audit                     Skip cargo-audit invocation during security gate\n\
+           --no-strict-hygiene                  Disable extra unsafe/partial/extern Lean checks\n\
+           -h, --help                           Show this help message"
     );
 }
 
@@ -281,6 +282,24 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        "bend-lock" => {
+            let manifest = bend::lock_bend_contracts(&cfg.bend)?;
+            println!(
+                "[+] Locked {} Bend law(s) and {} kernel file(s) -> {}",
+                manifest.laws.len(),
+                manifest.kernel_files.len(),
+                manifest.manifest_sha256
+            );
+            Ok(())
+        }
+        "bend" => {
+            let report = bend::run_bend_verification(&cfg.bend);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "provision" => {
             let script = default_provision_script_path();
             let report =
@@ -357,6 +376,7 @@ fn main() -> Result<()> {
                 "leanchecker",
                 "rattle",
                 "antt",
+                "bend",
                 "bazel",
                 "bazelisk",
                 "python3",
@@ -369,6 +389,7 @@ fn main() -> Result<()> {
                 if let Some(obj) = doc.as_object_mut() {
                     obj.insert("wsl_lean".to_string(), pipeline::probe_wsl_lean());
                     obj.insert("wsl_rattle".to_string(), rattle::probe_wsl_rattle());
+                    obj.insert("wsl_bend".to_string(), bend::probe_wsl_bend());
                 }
             }
             println!("{}", serde_json::to_string_pretty(&doc)?);
@@ -475,10 +496,13 @@ mod tests {
             "help"
         );
 
-        for cmd in ["python", "python-lock", "rattle", "rattle-lock"] {
+        for cmd in ["python", "python-lock", "rattle", "rattle-lock", "bend", "bend-lock"] {
             let p = parse_cli_args(&s(&["leangate", cmd])).unwrap();
             assert_eq!(p.subcommand, cmd);
             assert!(parse_cli_args(&s(&["leangate", cmd, "extra_arg"])).is_err());
         }
+        let bp = parse_cli_args(&s(&["leangate", "provision", "--mode", "bend", "--dry-run"]))
+            .unwrap();
+        assert_eq!(bp.provision_mode, ProvisionMode::Bend);
     }
 }

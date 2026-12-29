@@ -10,7 +10,7 @@ description: Fail-closed Rust-to-Lean 4, Python, and advisory Rattle/AnTT formal
 ## Architecture & Core Invariants
 
 1. **Target the Containment Kernel Only (AgentOctopus)**: When verifying `AgentOctopus`, always pass `--config formal/leangate.json` targeting `formal/rust_kernel` (`agent_octopus_containment_kernel`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero Cargo dependencies) and `formal/` (`AgentOctopusFormal`). Never target a full workspace `Cargo.toml` directly.
-2. **Never Weaken Locked Specifications**: `Spec.lean`, `contracts.sha256.json`, `python_contracts.sha256.json`, Rattle `.rt` contracts (`requires`/`ensures`), Bazel build files, `.antt` specs, and Python project manifests (`pyproject.toml`, `requirements.txt`) are SHA-256 pinned using constant-time digest comparison. Mutating lock/provision commands (`lock-spec`, `rattle-lock`, `python-lock`, `provision`) are **CLI-only** and intentionally omitted from MCP.
+2. **Never Weaken Locked Specifications**: `Spec.lean`, `contracts.sha256.json`, `python_contracts.sha256.json`, Rattle `.rt` contracts (`requires`/`ensures`), Bazel build files, `.antt` specs, and Python project manifests (`pyproject.toml`, `requirements.txt`) are SHA-256 pinned using constant-time digest comparison. Mutating lock/provision commands (`lock-spec`, `rattle-lock`, `python-lock`, `bend-lock`, `provision`) are **CLI-only** and intentionally omitted from MCP.
 3. **Fail Closed on Every Stage**: Never bypass `sorry`, `admit`, `native_decide`, `sorryAx`, `ofReduceBool`, `trustCompiler`, custom `axiom`, `unsafe`, raw pointers, C FFI, subprocess calls, `exclude_lean_dirs` safety rules (`AgentOctopusFormal`, `.`, `..`, empty, and path separators are forbidden), or missing lock files.
 4. **Foundational `#print axioms` Allowlist**: Both `headline_theorem` and every `#print axioms` declaration in `axiom_audit_file` (`AxiomAudit.lean`, parsed in full before any diagnostic truncation) must depend solely on `{propext, Classical.choice, Quot.sound}`.
 5. **WSL2 & Windows 11 Smart App Control Fallback**: On Windows hosts where Smart App Control (`os error 4551` / `0xC0E90002`) blocks unsigned native `.exe` execution, set `"use_wsl": true` in `leangate.json` (and `"rattle": { "use_wsl": true }`) so `leangate` routes `lake build --wfail`, `lake env lean`, and Rattle/AnTT checks through WSL2 (`$HOME/.elan/bin/lake` Lean 4.36.0 / `$HOME/.local/bin`) with zero user/system `PATH` or Registry mutation.
@@ -21,6 +21,7 @@ description: Fail-closed Rust-to-Lean 4, Python, and advisory Rattle/AnTT formal
 
 - **`leangate-rust-lean-verify`** (`skills/leangate-rust-lean-verify/SKILL.md`): End-to-end Rust-to-Lean 4 verification (`lock-spec`, `security`, `hygiene`, `verify`, Charon/Aeneas extraction, `AxiomAudit.lean`, `exclude_lean_dirs`, WSL2 fallback).
 - **`leangate-python-rattle-verify`** (`skills/leangate-python-rattle-verify/SKILL.md`): Python contract locking & static security (`python-lock`, `python`) and Rattle/AnTT advisory verification (`rattle-lock`, `rattle`, `--backend both|rattle`, `antt-project.json`, cache isolation).
+- **`leangate-bend-verify`** (`skills/leangate-bend-verify/SKILL.md`): Bend 2 proof verification (`bend-lock`, `bend`, `LAWS.bend`, `PROOF.bend`, `bend --verdict`, `bunfig.toml`/`.env` isolation, `@unsafe` / `def f?(..)` hygiene, WSL2 fallback).
 - **`leangate-mcp-and-provision`** (`skills/leangate-mcp-and-provision/SKILL.md`): Toolchain diagnostics (`doctor`), WSL2/Linux provisioning (`provision`), MCP client config generation (`init-mcp`), and stdio JSON-RPC 2.0 server (`mcp`).
 
 ## CLI Subcommands Reference
@@ -37,10 +38,12 @@ Syntax: `leangate` with optional flags and subcommand (default subcommand when o
 | `rattle` | Run isolated-cache Rattle/AnTT advisory verification (`advisory_research_preview: true`) | Yes (`leangate_rattle_verify`) |
 | `python-lock` | Pin `.py` function signatures and project manifests into `python_contracts.sha256.json` | No (CLI-only) |
 | `python` | Verify Python contract lock, static security, type annotations, and optional `pip-audit` | Yes (`leangate_python_verify`) |
+| `bend-lock` | Pin `LAWS.bend` and BendTT Lean kernel (`*.lean`) SHA-256 digests into `bend_contracts.sha256.json` | No (CLI-only) |
+| `bend` | Verify Bend 2 isolation, `LAWS.bend` lock, `@unsafe`/`def f?(..)` hygiene, and `bend --verdict` | Yes (`leangate_bend_verify`) |
 | `provision` | Auto-provision WSL2/Linux tools into user-scoped `$HOME` directories | No (CLI-only) |
 | `mcp` | Start stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) | Server entrypoint |
 | `init-mcp` | Print `mcpServers.leangate` JSON configuration snippet (propagates `--config`) | No (CLI-only) |
-| `doctor` | Probe local tools (5s timeout) and WSL2 `lean` / `rattle` / `antt` / `bazel` availability | No (CLI-only) |
+| `doctor` | Probe local tools (5s timeout) and WSL2 `lean` / `rattle` / `antt` / `bend` / `bazel` availability | No (CLI-only) |
 | `help` | Print CLI usage summary (equivalent to `-h` / `--help`) | No (CLI-only) |
 
 ### CLI Flags
@@ -49,7 +52,7 @@ Syntax: `leangate` with optional flags and subcommand (default subcommand when o
 |---|---|---|
 | `--config <path>` | All subcommands | Load JSON configuration and resolve relative paths against its parent directory |
 | `--backend <lean4\|rattle\|both>` | `verify` | Select backend (`lean4`, `rattle`, or `both`; aliases: `lean`, `antt`, `all`) |
-| `--mode <base\|aeneas\|rattle\|all>` | `provision` | Select tool group to provision (aliases: `charon` -> `aeneas`, `antt` -> `rattle`) |
+| `--mode <base\|aeneas\|rattle\|bend\|all>` | `provision` | Select tool group to provision (aliases: `charon` -> `aeneas`, `antt` -> `rattle`, `bend2` -> `bend`) |
 | `--dry-run` | `provision` | Print `ProvisionPlan` JSON without executing provisioning script |
 | `--skip-extract` | `verify` | Skip Charon/Aeneas extraction and verify existing Lean files directly |
 | `--no-cargo-audit` | `security`, `verify` | Skip `cargo audit --quiet` dependency advisory check |
@@ -66,6 +69,7 @@ Syntax: `leangate` with optional flags and subcommand (default subcommand when o
 | `leangate_audit_axioms` | `{}` | `#print axioms` check for `headline_theorem` and optional `axiom_audit_file` |
 | `leangate_rattle_verify` | `{}` | Advisory Rattle/AnTT verification (`advisory_research_preview: true`) |
 | `leangate_python_verify` | `{}` | Python contract lock, static security, type-annotation check, and optional `pip-audit` |
+| `leangate_bend_verify` | `{}` | Bend 2 isolation, `LAWS.bend` lock, hygiene, and `bend --verdict` verification |
 
 ## Common CLI Examples
 
@@ -78,6 +82,8 @@ leangate rattle-lock --config formal/leangate.json
 leangate rattle --config formal/leangate.json
 leangate python-lock --config formal/leangate.json
 leangate python --config formal/leangate.json
+leangate bend-lock --config formal/leangate.json
+leangate bend --config formal/leangate.json
 leangate provision --mode base --dry-run
 leangate --config formal/leangate.json init-mcp
 leangate --config formal/leangate.json mcp
@@ -89,3 +95,4 @@ leangate help
 - **Top-level fields** (`Config` in `src/config.rs`): `rust_crate_dir`, `lean_project_dir`, `llbc_output`, `aeneas_output_dir`, `spec_file`, `spec_hash_file`, `theorem_module`, `headline_theorem`, `axiom_audit_file`, `exclude_lean_dirs`, `skip_extract`, `use_wsl`, `strict_hygiene`, `run_cargo_audit`, `backend` (`"lean4" | "rattle" | "both"`).
 - **Nested `rattle` (`RattleConfig`)**: `enabled`, `advisory_research_preview` (defaults `true`), `rattle_project_dir`, `contract_lock_file`, `use_wsl`, `isolated_cache_dir`, `require_total`, `allow_unsafe`.
 - **Nested `python` (`PythonConfig`)**: `python_project_dir`, `contract_lock_file`, `run_pip_audit`, `require_type_annotations`, `exclude_dirs`.
+- **Nested `bend` (`BendConfig`)**: `enabled`, `bend_project_dir`, `laws_file`, `proof_file`, `contract_lock_file`, `use_wsl`, `require_verdict`, `allow_unsafe`, `forbid_holes`, `isolate_bun_env`, `exclude_dirs`.

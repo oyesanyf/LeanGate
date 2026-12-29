@@ -10,7 +10,7 @@ TOOLS_ROOT="${LEANGATE_TOOLS_ROOT:-$HOME/.leangate-tools}"
 LOCAL_BIN="$HOME/.local/bin"
 
 mkdir -p "$LOCAL_BIN" "$TOOLS_ROOT"
-export PATH="$HOME/.cargo/bin:$LOCAL_BIN:$HOME/.elan/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$LOCAL_BIN:$HOME/.bun/bin:$HOME/.elan/bin:$PATH"
 
 log() {
   printf '[leangate-provision] %s\n' "$*"
@@ -120,6 +120,44 @@ install_rattle_and_antt() {
   fi
 }
 
+install_bend() {
+  log "Checking bend (Bend 2)..."
+  if [ -x "$HOME/.bend/bin/bend" ]; then
+    ln -sf "$HOME/.bend/bin/bend" "$LOCAL_BIN/bend"
+    log "bend: $LOCAL_BIN/bend ($("$HOME/.bend/bin/bend" version 2>/dev/null | head -n 1 || true))"
+    return 0
+  fi
+  if command -v bend >/dev/null 2>&1; then
+    log "bend: $(command -v bend) ($(bend version 2>/dev/null | head -n 1 || true))"
+    return 0
+  fi
+  if [ -x "$LOCAL_BIN/bend" ]; then
+    log "bend: $LOCAL_BIN/bend"
+    return 0
+  fi
+  log "Installing bend via official Bend 2 user-scoped installer (no system PATH/Registry mutation)..."
+  if ! curl -fsSL https://bend-lang.com/install.sh -o "$TOOLS_ROOT/bend-install.sh"; then
+    log "ERROR: Failed to download https://bend-lang.com/install.sh"
+    return 1
+  fi
+  HOME="$HOME" sh "$TOOLS_ROOT/bend-install.sh"
+  export PATH="$HOME/.bend/bin:$HOME/.cargo/bin:$LOCAL_BIN:$HOME/.bun/bin:$HOME/.elan/bin:$PATH"
+  if [ -x "$HOME/.bend/bin/bend" ]; then
+    ln -sf "$HOME/.bend/bin/bend" "$LOCAL_BIN/bend"
+  fi
+  if ! command -v bend >/dev/null 2>&1 && [ ! -x "$LOCAL_BIN/bend" ]; then
+    log "ERROR: Bend 2 binary not found after running install.sh (refusing to fall back to Bend 1 cargo crate bend-lang)."
+    return 1
+  fi
+  log "bend: $(command -v bend || echo "$LOCAL_BIN/bend")"
+  if command -v elan >/dev/null 2>&1; then
+    if ! elan toolchain list | grep -q 'lean4:v4.34.0'; then
+      log "Installing Lean v4.34.0 side-by-side (required by Bend 2 --verdict BendTT kernel)..."
+      elan toolchain install leanprover/lean4:v4.34.0
+    fi
+  fi
+}
+
 case "$MODE" in
   --base)
     install_base
@@ -132,13 +170,17 @@ case "$MODE" in
     install_base
     install_rattle_and_antt
     ;;
+  --bend)
+    install_bend
+    ;;
   --all)
     install_base
     install_aeneas_and_charon
     install_rattle_and_antt
+    install_bend
     ;;
   *)
-    echo "Usage: $0 [--all | --base | --aeneas | --rattle]" >&2
+    echo "Usage: $0 [--all | --base | --aeneas | --rattle | --bend]" >&2
     exit 1
     ;;
 esac
