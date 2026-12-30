@@ -328,9 +328,9 @@ def call_openai_chat(
     provider_url: str,
     model: str,
     messages: List[Dict[str, str]],
-    timeout: float = 120.0,
+    timeout: float = 240.0,
     temperature: float = 0.2,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
     api_key: Optional[str] = None,
 ) -> str:
     """Call an OpenAI-compatible /chat/completions endpoint using stdlib urllib."""
@@ -357,9 +357,27 @@ def call_openai_chat(
     choices = data.get("choices") or []
     if not choices:
         raise ValueError("Inference response contained zero choices.")
-    content = choices[0].get("message", {}).get("content", "")
+    choice = choices[0]
+    message = choice.get("message", {})
+    content = message.get("content", "")
     if not isinstance(content, str) or not content.strip():
-        raise ValueError("Inference response message content was empty.")
+        finish_reason = choice.get("finish_reason")
+        reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+        usage = data.get("usage") or {}
+        comp_tokens = usage.get("completion_tokens")
+        if reasoning and finish_reason == "stop":
+            # Some GGUF reasoning-model templates (e.g. Goedel-Prover-V2-8B) emit
+            # the complete answer including fenced Lean code inside `reasoning`.
+            return str(reasoning)
+        if reasoning:
+            raise ValueError(
+                f"Inference response message content was empty "
+                f"(finish_reason={finish_reason}, completion_tokens={comp_tokens}, max_tokens={max_tokens}; "
+                f"model spent output budget in `reasoning`)."
+            )
+        raise ValueError(
+            f"Inference response message content was empty (finish_reason={finish_reason})."
+        )
     return content
 
 

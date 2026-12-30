@@ -379,6 +379,74 @@ for line in sys.stdin:
         closed.server_close()
         self.assertEqual(po.main(["--probe-only", "--provider-url", f"http://127.0.0.1:{closed_port}/v1"]), 1)
 
+    def test_reasoning_fallback_requires_stop_finish_reason(self) -> None:
+        class _ReasoningHandler(http.server.BaseHTTPRequestHandler):
+            payload: dict = {}
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    _ = self.rfile.read(length)
+                body = json.dumps(self.payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _ReasoningHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            _ReasoningHandler.payload = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning": "Thought.\n```lean4\ntheorem t : True := trivial\n```",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"completion_tokens": 42},
+            }
+            out = po.call_openai_chat(
+                f"http://127.0.0.1:{port}/v1",
+                "goedel-prover-v2:8b-q4_K_M",
+                [{"role": "user", "content": "prove"}],
+            )
+            self.assertIn("theorem t : True := trivial", out)
+
+            _ReasoningHandler.payload = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning": "Truncated thought...",
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {"completion_tokens": 8192},
+            }
+            with self.assertRaises(ValueError) as ctx:
+                po.call_openai_chat(
+                    f"http://127.0.0.1:{port}/v1",
+                    "goedel-prover-v2:8b-q4_K_M",
+                    [{"role": "user", "content": "prove"}],
+                )
+            self.assertIn("finish_reason=length", str(ctx.exception))
+            self.assertIn("reasoning", str(ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_symlink_escape_rejected_by_write_scope_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "proj"
