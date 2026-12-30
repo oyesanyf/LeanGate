@@ -166,18 +166,44 @@ pub fn verify_spec_manifest(lean_dir: &Path, manifest_path: &Path) -> Result<()>
         );
     }
 
+    let canon_base = fs::canonicalize(lean_dir).with_context(|| {
+        format!(
+            "Failed to canonicalize lean_project_dir {}",
+            lean_dir.display()
+        )
+    })?;
+
     for (rel_path, expected_hash_raw) in &manifest.entries {
         let joined = safe_join(lean_dir, Path::new(rel_path)).with_context(|| {
             format!("FAIL-CLOSED: Unsafe path in spec manifest: `{}`", rel_path)
         })?;
-        if !joined.is_file() {
+        if !joined.exists() {
+            bail!(
+                "FAIL-CLOSED: Pinned spec manifest file missing: {}",
+                rel_path
+            );
+        }
+        let canon_target = fs::canonicalize(&joined).with_context(|| {
+            format!(
+                "FAIL-CLOSED: Failed to canonicalize pinned manifest file: {}",
+                rel_path
+            )
+        })?;
+        if !canon_target.starts_with(&canon_base) {
+            bail!(
+                "FAIL-CLOSED: Pinned spec manifest file `{}` resolves outside lean_project_dir ({})",
+                rel_path,
+                canon_target.display()
+            );
+        }
+        if !canon_target.is_file() {
             bail!(
                 "FAIL-CLOSED: Pinned spec manifest file missing: {}",
                 rel_path
             );
         }
         let expected_hash = expected_hash_raw.trim().to_ascii_lowercase();
-        let actual_hash = compute_sha256(&joined)?.to_ascii_lowercase();
+        let actual_hash = compute_sha256(&canon_target)?.to_ascii_lowercase();
         if !constant_time_eq(actual_hash.as_bytes(), expected_hash.as_bytes()) {
             bail!(
                 "FAIL-CLOSED: Pinned immutable file `{}` has been tampered with!\n  expected: {}\n  actual:   {}",
@@ -196,6 +222,38 @@ pub fn verify_spec_and_manifest(cfg: &Config) -> Result<()> {
     verify_spec_integrity(&cfg.spec_file, &cfg.spec_hash_file)?;
     if let Some(ref manifest_path) = cfg.spec_manifest_file {
         verify_spec_manifest(&cfg.lean_project_dir, manifest_path)?;
+        // Ensure required immutable entries (`spec_file` and configured `axiom_audit_file`)
+        // are actually present in the verified manifest so omissions cannot bypass pinning.
+        let raw = fs::read_to_string(manifest_path).with_context(|| {
+            format!(
+                "Failed to read spec manifest lock file {}",
+                manifest_path.display()
+            )
+        })?;
+        let manifest: SpecManifest = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "Failed to parse spec manifest lock file {}",
+                manifest_path.display()
+            )
+        })?;
+        let spec_rel = rel_posix_inside_lean_dir(&cfg.lean_project_dir, &cfg.spec_file)?;
+        if !manifest.entries.contains_key(&spec_rel) {
+            bail!(
+                "FAIL-CLOSED: Spec manifest {} omits required spec_file `{}`",
+                manifest_path.display(),
+                spec_rel
+            );
+        }
+        if let Some(ref audit_path) = cfg.axiom_audit_file {
+            let audit_rel = rel_posix_inside_lean_dir(&cfg.lean_project_dir, audit_path)?;
+            if !manifest.entries.contains_key(&audit_rel) {
+                bail!(
+                    "FAIL-CLOSED: Spec manifest {} omits required axiom_audit_file `{}`",
+                    manifest_path.display(),
+                    audit_rel
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -779,6 +837,40 @@ mod tests {
         fs::write(&outside_file, "theorem x : True := trivial\n").unwrap();
         assert!(lock_spec_manifest(&dir, &outside_file, None, &manifest_path).is_err());
         assert!(lock_spec_manifest(&dir, &spec, Some(&outside_file), &manifest_path).is_err());
+
+        // Manifest that omits configured axiom_audit_file fails closed in verify_spec_and_manifest
+        fs::write(&funs, "def f : Nat := 1\n").unwrap();
+        let spec_hash = dir.join("Spec.lean.sha256");
+        lock_spec(&spec, &spec_hash).unwrap();
+        lock_spec_manifest(&dir, &spec, None, &manifest_path).unwrap();
+        let cfg_missing_audit = Config {
+            lean_project_dir: dir.clone(),
+            spec_file: spec.clone(),
+            spec_hash_file: spec_hash,
+            spec_manifest_file: Some(manifest_path.clone()),
+            axiom_audit_file: Some(audit.clone()),
+            ..Config::default()
+        };
+        let err_omit = verify_spec_and_manifest(&cfg_missing_audit).unwrap_err();
+        assert!(err_omit.to_string().contains("omits required axiom_audit_file"));
+
+        // Symlink inside lean_dir escaping outside lean_dir fails closed
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("Target/Escape.lean");
+            std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
+            let mut esc_entries = BTreeMap::new();
+            esc_entries.insert("Target/Escape.lean".to_string(), compute_sha256(&outside_file).unwrap());
+            let esc_manifest = SpecManifest {
+                version: 1,
+                manifest_sha256: compute_manifest_digest(&esc_entries),
+                entries: esc_entries,
+            };
+            fs::write(&manifest_path, serde_json::to_string_pretty(&esc_manifest).unwrap()).unwrap();
+            let err_esc = verify_spec_manifest(&dir, &manifest_path).unwrap_err();
+            assert!(err_esc.to_string().contains("outside lean_project_dir"));
+        }
+
         let _ = fs::remove_dir_all(&outside_dir);
 
         let _ = fs::remove_dir_all(&dir);

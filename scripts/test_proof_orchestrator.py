@@ -254,6 +254,8 @@ class ProofOrchestratorTests(unittest.TestCase):
     def test_extract_code_block_handles_multiple_fences_bend_and_raw(self) -> None:
         multi = "Draft:\n```lean\n-- bad\n```\nFinal:\n```lean\ntheorem ok : True := trivial\n```"
         self.assertEqual(po.extract_code_block(multi, "lean4"), "theorem ok : True := trivial\n")
+        trailing_untagged = "```lean\ntheorem keep : True := trivial\n```\nCompiler note:\n```\nno errors\n```"
+        self.assertEqual(po.extract_code_block(trailing_untagged, "lean4"), "theorem keep : True := trivial\n")
         bend_src = "```bend\ndef id(x): return x\n```"
         self.assertEqual(po.extract_code_block(bend_src, "bend"), "def id(x): return x\n")
         self.assertEqual(po.extract_code_block("theorem raw : True := trivial", "lean4"), "theorem raw : True := trivial\n")
@@ -390,6 +392,18 @@ for line in sys.stdin:
                 self.skipTest("symlinks unavailable in this environment")
             with self.assertRaises(ValueError):
                 po.validate_write_path(root, "Proof.lean")
+
+            # Also test symlink *inside* project_dir targeting protected Target/Spec.lean
+            target_dir = root / "Target"
+            target_dir.mkdir()
+            spec = target_dir / "Spec.lean"
+            spec.write_text("theorem spec : True := trivial\n", encoding="utf-8")
+            proofs_dir = root / "Proofs"
+            proofs_dir.mkdir()
+            in_tree_link = proofs_dir / "Alias.lean"
+            in_tree_link.symlink_to(spec)
+            with self.assertRaises(ValueError):
+                po.validate_write_path(root, "Proofs/Alias.lean")
 
     def test_run_orchestration_rejects_external_url_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

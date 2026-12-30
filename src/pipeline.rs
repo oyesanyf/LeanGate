@@ -52,10 +52,10 @@ pub struct VerificationReport {
 }
 
 /// Parses Lean 4 / Lake diagnostic lines (`<file>:<line>:<col>: <severity>: <message>`)
-/// into structured `DiagnosticItem` records.
+/// into structured `DiagnosticItem` records. Supports both POSIX and Windows drive-letter paths.
 pub fn parse_lake_diagnostics(output: &str) -> Vec<DiagnosticItem> {
     let re = Regex::new(
-        r"(?m)^(?:error|warning):\s*([^:\r\n]+):(\d+):(\d+):\s*(.+)$|^([^:\r\n]+):(\d+):(\d+):\s*(error|warning|info)(?:\(([^)]+)\))?:\s*(.+)$",
+        r"(?m)^(?:error|warning):\s*((?:[A-Za-z]:[\\/])?[^:\r\n]+):(\d+):(\d+):\s*(.+)$|^((?:[A-Za-z]:[\\/])?[^:\r\n]+):(\d+):(\d+):\s*(error|warning|info)(?:\(([^)]+)\))?:\s*(.+)$",
     )
     .expect("valid diagnostic regex");
 
@@ -199,7 +199,21 @@ pub fn probe_loopback_json(port: u16, path: &str, service: &str, timeout_ms: u64
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    let deadline = start + timeout;
     while buf.len() < MAX_PROBE_BYTES {
+        let now = Instant::now();
+        if now >= deadline {
+            return serde_json::json!({
+                "service": service,
+                "endpoint": endpoint,
+                "reachable": false,
+                "models": [],
+                "timeout_ms": timeout_ms,
+                "elapsed_ms": start.elapsed().as_millis(),
+                "error": "probe deadline exceeded"
+            });
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -229,14 +243,27 @@ pub fn probe_loopback_json(port: u16, path: &str, service: &str, timeout_ms: u64
     let status_ok = headers
         .lines()
         .next()
-        .map(|l| l.contains(" 200 "))
+        .map(|l| l.split_whitespace().nth(1) == Some("200"))
         .unwrap_or(false);
     let is_chunked = headers
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
     let raw_body = &buf[header_end + 4..];
     let body_bytes = if is_chunked {
-        decode_chunked_body(raw_body).unwrap_or_else(|| raw_body.to_vec())
+        match decode_chunked_body(raw_body) {
+            Some(decoded) => decoded,
+            None => {
+                return serde_json::json!({
+                    "service": service,
+                    "endpoint": endpoint,
+                    "reachable": false,
+                    "models": [],
+                    "timeout_ms": timeout_ms,
+                    "elapsed_ms": start.elapsed().as_millis(),
+                    "error": "malformed chunked HTTP body"
+                });
+            }
+        }
     } else {
         raw_body.to_vec()
     };
@@ -1185,6 +1212,24 @@ Target/Proof.lean:18:0: warning: unused variable `x`\n";
         assert_eq!(hyg[0].file.as_deref(), Some("lean_verify/Target/Proof.lean"));
         assert_eq!(hyg[0].line, Some(9));
         assert_eq!(hyg[0].code.as_deref(), Some("hygiene_violation"));
+
+        // Windows drive-letter paths
+        let win_out = "D:\\harfile\\LeanGate\\lean_verify\\Target\\Proof.lean:14:2: error: type mismatch\n\
+                       error: D:/harfile/LeanGate/lean_verify/Target/Proof.lean:21:5: unknown constant\n";
+        let win_items = parse_lake_diagnostics(win_out);
+        assert_eq!(win_items.len(), 2);
+        assert_eq!(
+            win_items[0].file.as_deref(),
+            Some("D:\\harfile\\LeanGate\\lean_verify\\Target\\Proof.lean")
+        );
+        assert_eq!(win_items[0].line, Some(14));
+        assert_eq!(win_items[0].column, Some(2));
+        assert_eq!(
+            win_items[1].file.as_deref(),
+            Some("D:/harfile/LeanGate/lean_verify/Target/Proof.lean")
+        );
+        assert_eq!(win_items[1].line, Some(21));
+        assert_eq!(win_items[1].column, Some(5));
     }
 
     #[test]
@@ -1351,6 +1396,44 @@ Target/Proof.lean:18:0: warning: unused variable `x`\n";
         thang.join().unwrap();
         assert_eq!(rhang["reachable"], false);
         assert!(elapsed < Duration::from_millis(1200), "hang probe exceeded budget: {:?}", elapsed);
+
+        // Bare `HTTP/1.1 200` (no trailing reason phrase) parses accurately
+        let lbare = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pbare = lbare.local_addr().unwrap().port();
+        let tbare = thread::spawn(move || {
+            if let Ok((mut sock, _)) = lbare.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let body = r#"{"models":[{"name":"goedel-prover-v2:8b"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let rbare = probe_loopback_json(pbare, "/api/tags", "ollama", LOOPBACK_PROBE_TIMEOUT_MS);
+        tbare.join().unwrap();
+        assert_eq!(rbare["reachable"], true);
+        assert_eq!(rbare["models"][0], "goedel-prover-v2:8b");
+
+        // Malformed chunked body fails cleanly (reachable: false)
+        let lbadc = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pbadc = lbadc.local_addr().unwrap().port();
+        let tbadc = thread::spawn(move || {
+            if let Ok((mut sock, _)) = lbadc.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzzz\r\nbad\r\n",
+                );
+            }
+        });
+        let rbadc = probe_loopback_json(pbadc, "/api/tags", "ollama", LOOPBACK_PROBE_TIMEOUT_MS);
+        tbadc.join().unwrap();
+        assert_eq!(rbadc["reachable"], false);
+        assert!(rbadc["error"].as_str().unwrap_or("").contains("chunked"));
     }
 
     #[test]

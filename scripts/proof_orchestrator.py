@@ -237,8 +237,28 @@ def validate_write_path(project_dir: Path, target_rel: str) -> Path:
 
     root_resolved = project_dir.resolve()
     full_path = (root_resolved / norm).resolve()
-    if not str(full_path).startswith(str(root_resolved) + os.sep):
-        raise ValueError(f"Write refused: resolved path escapes project root: {full_path}")
+    try:
+        resolved_rel = full_path.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"Write refused: resolved path escapes project root: {full_path}") from exc
+
+    # Re-validate the resolved relative path so symlinks *inside* project_dir
+    # cannot redirect writes to Spec.lean, Funs.lean, lakefile.toml, etc.
+    resolved_norm = resolved_rel.as_posix()
+    resolved_lower = resolved_norm.lower()
+    resolved_base = resolved_rel.name.lower()
+    if resolved_base in FORBIDDEN_FILENAMES or ".sha256" in resolved_lower:
+        raise ValueError(f"Write refused: resolved path {resolved_norm!r} is a protected immutable file.")
+    resolved_allowed = (
+        resolved_lower == "proof.lean"
+        or resolved_lower == "target/proof.lean"
+        or (resolved_lower.startswith("proofs/") and resolved_lower.endswith(".lean"))
+        or resolved_lower == "proof.bend"
+    )
+    if not resolved_allowed:
+        raise ValueError(
+            f"Write refused: resolved path {resolved_norm!r} is outside allowed proof scope."
+        )
     return full_path
 
 
@@ -256,6 +276,21 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically replace `path` via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 class FileSnapshot:
     """Atomic byte-exact snapshot for rollback on failure or budget exhaustion."""
 
@@ -267,18 +302,25 @@ class FileSnapshot:
 
     def restore(self) -> None:
         if self.existed:
-            self.path.write_bytes(self.original_bytes)
+            atomic_write_bytes(self.path, self.original_bytes)
         elif self.path.exists():
             self.path.unlink()
 
 
 def extract_code_block(response_text: str, backend: str = "lean4") -> str:
-    """Extract the last fenced code block if present, otherwise return raw text."""
-    lang_hint = "bend" if backend == "bend" else "lean"
-    pattern = re.compile(rf"```(?:{lang_hint}|lean4)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-    matches = pattern.findall(response_text)
-    if matches:
-        return matches[-1].strip() + "\n"
+    """Extract the last language-tagged code block, else last untagged fence, else raw text."""
+    if backend == "bend":
+        tagged_re = re.compile(r"```bend\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+    else:
+        tagged_re = re.compile(r"```(?:lean4|lean)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+    tagged = tagged_re.findall(response_text)
+    if tagged:
+        return tagged[-1].strip() + "\n"
+
+    untagged_re = re.compile(r"```\s*\n(.*?)```", re.DOTALL)
+    untagged = untagged_re.findall(response_text)
+    if untagged:
+        return untagged[-1].strip() + "\n"
     return response_text.strip() + "\n"
 
 
@@ -573,8 +615,7 @@ def run_orchestration(
                 api_key=api_key,
             )
             candidate = validate_and_normalize_text(extract_code_block(worker_raw, backend))
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_bytes(candidate.encode("utf-8"))
+            atomic_write_bytes(target_path, candidate.encode("utf-8"))
 
             passed, feedback, gate_steps = run_authoritative_gate(mcp_cmd, backend)
             rounds.append(
