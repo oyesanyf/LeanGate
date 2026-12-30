@@ -251,6 +251,163 @@ class ProofOrchestratorTests(unittest.TestCase):
         res = po.probe_endpoint(f"http://127.0.0.1:{closed_port}/v1", timeout=0.4)
         self.assertFalse(res["reachable"])
 
+    def test_extract_code_block_handles_multiple_fences_bend_and_raw(self) -> None:
+        multi = "Draft:\n```lean\n-- bad\n```\nFinal:\n```lean\ntheorem ok : True := trivial\n```"
+        self.assertEqual(po.extract_code_block(multi, "lean4"), "theorem ok : True := trivial\n")
+        bend_src = "```bend\ndef id(x): return x\n```"
+        self.assertEqual(po.extract_code_block(bend_src, "bend"), "def id(x): return x\n")
+        self.assertEqual(po.extract_code_block("theorem raw : True := trivial", "lean4"), "theorem raw : True := trivial\n")
+
+    def test_exception_during_inference_rolls_back_snapshot(self) -> None:
+        class _Fail500Handler(_LoopbackInferenceHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(500)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Fail500Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                lean_dir = root / "lean_verify"
+                target_dir = lean_dir / "Target"
+                target_dir.mkdir(parents=True)
+                spec = target_dir / "Spec.lean"
+                proof = target_dir / "Proof.lean"
+                spec.write_text("theorem ok : True := trivial\n", encoding="utf-8")
+                orig = "theorem keep_me : True := trivial\n"
+                proof.write_text(orig, encoding="utf-8")
+                mcp_script = root / "fake_mcp.py"
+                mcp_script.write_text(_FAKE_MCP_SERVER_CODE, encoding="utf-8")
+
+                res = po.run_orchestration(
+                    project_dir=lean_dir,
+                    target_rel="Target/Proof.lean",
+                    spec_path=spec,
+                    context_paths=[],
+                    provider_url=f"http://127.0.0.1:{port}/v1",
+                    model="goedel-prover-v2:8b-q4_K_M",
+                    mcp_cmd=[sys.executable, str(mcp_script), str(proof)],
+                    run_dir=root / "run_err",
+                    max_rounds=2,
+                )
+                self.assertFalse(res["verified"])
+                self.assertTrue(res["rolled_back"])
+                self.assertEqual(proof.read_text(encoding="utf-8"), orig)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_bend_backend_routes_to_leangate_bend_verify_and_probe_only_cli(self) -> None:
+        bend_mcp_code = r"""
+import json, pathlib, sys
+proof_path = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    rid = req["id"]
+    if req.get("method") == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "bend-test", "version": "0.1.0"}}}
+    elif req.get("method") == "tools/call":
+        name = req["params"]["name"]
+        content = proof_path.read_text(encoding="utf-8") if proof_path.exists() else ""
+        ok = (name == "leangate_bend_verify") and ("@unsafe" not in content)
+        payload = {"passed": ok, "verdict": "ALL PROOFS CHECK" if ok else "REJECTED"}
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": not ok}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"""
+        server = http.server.HTTPServer(("127.0.0.1", 0), _LoopbackInferenceHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/v1"
+            self.assertEqual(po.main(["--probe-only", "--provider-url", url]), 0)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bend_dir = root / "bend_target"
+                bend_dir.mkdir(parents=True)
+                laws = bend_dir / "LAWS.bend"
+                proof = bend_dir / "PROOF.bend"
+                laws.write_text("law ok : True\n", encoding="utf-8")
+                proof.write_text("def ok : True\n", encoding="utf-8")
+                mcp_script = root / "bend_mcp.py"
+                mcp_script.write_text(bend_mcp_code, encoding="utf-8")
+
+                _LoopbackInferenceHandler.call_idx = 0
+                _LoopbackInferenceHandler.replies = [
+                    "Prove law ok.",
+                    "```bend\n@unsafe def ok : True\n```",
+                    "```bend\ndef ok : True := trivial\n```",
+                ]
+                res = po.run_orchestration(
+                    project_dir=bend_dir,
+                    target_rel="PROOF.bend",
+                    spec_path=laws,
+                    context_paths=[],
+                    provider_url=url,
+                    model="mistralai/Leanstral-2603",
+                    mcp_cmd=[sys.executable, str(mcp_script), str(proof)],
+                    run_dir=root / "run_bend",
+                    backend="bend",
+                    max_rounds=2,
+                )
+                self.assertTrue(res["verified"])
+                self.assertEqual(res["rounds"][0]["gate_steps"], ["leangate_bend_verify"])
+                self.assertFalse(res["rounds"][0]["passed"])
+                self.assertTrue(res["rounds"][1]["passed"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        closed = http.server.HTTPServer(("127.0.0.1", 0), _LoopbackInferenceHandler)
+        closed_port = closed.server_address[1]
+        closed.server_close()
+        self.assertEqual(po.main(["--probe-only", "--provider-url", f"http://127.0.0.1:{closed_port}/v1"]), 1)
+
+    def test_symlink_escape_rejected_by_write_scope_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            outside = Path(tmp) / "outside.lean"
+            root.mkdir()
+            outside.write_text("secret\n", encoding="utf-8")
+            link = root / "Proof.lean"
+            try:
+                link.symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable in this environment")
+            with self.assertRaises(ValueError):
+                po.validate_write_path(root, "Proof.lean")
+
+    def test_run_orchestration_rejects_external_url_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "Spec.lean"
+            spec.write_text("theorem x : True := trivial\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                po.run_orchestration(
+                    project_dir=root,
+                    target_rel="Proof.lean",
+                    spec_path=spec,
+                    context_paths=[],
+                    provider_url="https://api.mistral.ai/v1",
+                    model=None,
+                    mcp_cmd=["leangate", "mcp"],
+                    run_dir=root / "run",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

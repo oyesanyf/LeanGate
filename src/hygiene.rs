@@ -750,6 +750,37 @@ mod tests {
         fs::write(&manifest_path, serde_json::to_string_pretty(&trav).unwrap()).unwrap();
         assert!(verify_spec_manifest(&dir, &manifest_path).is_err());
 
+        // Unsupported manifest version fails closed
+        let mut bad_ver = manifest.clone();
+        bad_ver.version = 2;
+        fs::write(&manifest_path, serde_json::to_string_pretty(&bad_ver).unwrap()).unwrap();
+        let err_ver = verify_spec_manifest(&dir, &manifest_path).unwrap_err();
+        assert!(err_ver.to_string().contains("version"));
+
+        // Empty entries fails closed
+        let empty = SpecManifest {
+            version: 1,
+            manifest_sha256: compute_manifest_digest(&BTreeMap::new()),
+            entries: BTreeMap::new(),
+        };
+        fs::write(&manifest_path, serde_json::to_string_pretty(&empty).unwrap()).unwrap();
+        let err_empty = verify_spec_manifest(&dir, &manifest_path).unwrap_err();
+        assert!(err_empty.to_string().contains("zero entries"));
+
+        // Deleting a pinned immutable file fails closed
+        lock_spec_manifest(&dir, &spec, Some(&audit), &manifest_path).unwrap();
+        fs::remove_file(&funs).unwrap();
+        let err_missing = verify_spec_manifest(&dir, &manifest_path).unwrap_err();
+        assert!(err_missing.to_string().contains("missing") && err_missing.to_string().contains("Target/Funs.lean"));
+
+        // Locking a spec_file or axiom_audit_file outside lean_project_dir fails closed
+        let outside_dir = make_temp_dir("manifest_outside");
+        let outside_file = outside_dir.join("Outside.lean");
+        fs::write(&outside_file, "theorem x : True := trivial\n").unwrap();
+        assert!(lock_spec_manifest(&dir, &outside_file, None, &manifest_path).is_err());
+        assert!(lock_spec_manifest(&dir, &spec, Some(&outside_file), &manifest_path).is_err());
+        let _ = fs::remove_dir_all(&outside_dir);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

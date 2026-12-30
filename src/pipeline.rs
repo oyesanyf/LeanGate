@@ -1289,4 +1289,106 @@ Target/Proof.lean:18:0: warning: unused variable `x`\n";
         );
         assert_eq!(std::env::var_os("PATH"), path_before);
     }
+
+    #[test]
+    fn decode_chunked_body_and_probe_edge_cases() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        // Valid multi-chunk with chunk extension
+        let chunked = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(chunked).as_deref(), Some(b"hello world".as_slice()));
+        // Truncated chunk returns None
+        assert!(decode_chunked_body(b"a\r\nshort\r\n").is_none());
+
+        // Chunked HTTP/1.1 Ollama response
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let body = r#"{"models":[{"name":"goedel-prover-v2:32b-q4_K_M"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let res = probe_loopback_json(port, "/api/tags", "ollama", LOOPBACK_PROBE_TIMEOUT_MS);
+        t.join().unwrap();
+        assert_eq!(res["reachable"], true);
+        assert_eq!(res["models"][0], "goedel-prover-v2:32b-q4_K_M");
+
+        // Non-200 HTTP response -> reachable: false
+        let l500 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p500 = l500.local_addr().unwrap().port();
+        let t500 = thread::spawn(move || {
+            if let Ok((mut sock, _)) = l500.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let r500 = probe_loopback_json(p500, "/v1/models", "vllm", LOOPBACK_PROBE_TIMEOUT_MS);
+        t500.join().unwrap();
+        assert_eq!(r500["reachable"], false);
+        assert_eq!(r500["models"].as_array().unwrap().len(), 0);
+
+        // Hanging socket respects strict timeout (~400ms)
+        let lhang = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phang = lhang.local_addr().unwrap().port();
+        let thang = thread::spawn(move || {
+            if let Ok((_sock, _)) = lhang.accept() {
+                thread::sleep(Duration::from_millis(900));
+            }
+        });
+        let start = Instant::now();
+        let rhang = probe_loopback_json(phang, "/api/tags", "ollama", LOOPBACK_PROBE_TIMEOUT_MS);
+        let elapsed = start.elapsed();
+        thang.join().unwrap();
+        assert_eq!(rhang["reachable"], false);
+        assert!(elapsed < Duration::from_millis(1200), "hang probe exceeded budget: {:?}", elapsed);
+    }
+
+    #[test]
+    fn diagnostics_fallback_and_serialization_backward_compat() {
+        let hyg_fallback = parse_hygiene_diagnostic("FAIL-CLOSED: No .lean files found");
+        assert_eq!(hyg_fallback.len(), 1);
+        assert_eq!(hyg_fallback[0].stage, "hygiene_scan");
+        assert!(hyg_fallback[0].file.is_none());
+
+        let warn_prefixed = "warning: Target/Proof.lean:7:3: unused variable `h`\n";
+        let parsed = parse_lake_diagnostics(warn_prefixed);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].severity, "warning");
+        assert_eq!(parsed[0].line, Some(7));
+        assert_eq!(parsed[0].column, Some(3));
+
+        // Passing report omits `diagnostics` field for backward compatibility
+        let passing = VerificationReport {
+            verified: true,
+            backend: "lean4".into(),
+            stage_reached: "complete".into(),
+            extraction_skipped: true,
+            axioms_used: vec!["propext".into()],
+            rattle_report: None,
+            diagnostics: vec![],
+            elapsed_ms: 1,
+            message: "ok".into(),
+        };
+        let passing_json = serde_json::to_value(&passing).unwrap();
+        assert!(passing_json.get("diagnostics").is_none());
+
+        // Failing report includes `diagnostics`
+        let failing = VerificationReport {
+            verified: false,
+            diagnostics: parsed,
+            ..passing
+        };
+        let failing_json = serde_json::to_value(&failing).unwrap();
+        assert_eq!(failing_json["diagnostics"].as_array().unwrap().len(), 1);
+    }
 }
