@@ -1,0 +1,114 @@
+name: "LeanGate Verification Gate"
+description: "Fail-closed deterministic security and formal-verification gatekeeper for Rust, Lean 4, Rattle/AnTT, Python, and Bend 2."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  mode:
+    description: "LeanGate subcommand to run: verify, security, hygiene, python, bend, rattle, or doctor"
+    required: false
+    default: "security"
+  config:
+    description: "Optional path to a leangate.json configuration file"
+    required: false
+    default: ""
+  skip-extract:
+    description: "Pass --skip-extract when mode=verify"
+    required: false
+    default: "true"
+  no-cargo-audit:
+    description: "Pass --no-cargo-audit to skip cargo-audit"
+    required: false
+    default: "true"
+  lean-version:
+    description: "Optional Lean 4 toolchain version to install via elan (e.g. leanprover/lean4:v4.36.0)"
+    required: false
+    default: ""
+  fail-on-findings:
+    description: "Fail the workflow step when LeanGate exits non-zero (set false for advisory rollout)"
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by LeanGate"
+    value: ${{ steps.run-leangate.outputs.exit-code }}
+  report-path:
+    description: "Path to the JSON report emitted by LeanGate"
+    value: ${{ steps.run-leangate.outputs.report-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Rust stable toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Install Lean 4 (if requested)
+      if: inputs.lean-version != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v elan >/dev/null 2>&1; then
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+        fi
+        elan toolchain install "${{ inputs.lean-version }}"
+        elan default "${{ inputs.lean-version }}"
+
+    - name: Cache LeanGate binary
+      id: cache-leangate
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/leangate-bin
+        key: leangate-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path), format('{0}/src/**/*.rs', github.action_path)) }}
+
+    - name: Build LeanGate release binary
+      if: steps.cache-leangate.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${{ runner.temp }}/leangate-bin"
+        cargo build --release --locked --manifest-path "${{ github.action_path }}/Cargo.toml" --target-dir "${{ runner.temp }}/leangate-build"
+        install -m 755 "${{ runner.temp }}/leangate-build/release/leangate" "${{ runner.temp }}/leangate-bin/leangate"
+
+    - name: Run LeanGate (${{ inputs.mode }})
+      id: run-leangate
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN="${{ runner.temp }}/leangate-bin/leangate"
+        REPORT="${{ runner.temp }}/leangate-report.json"
+        ARGS=("${{ inputs.mode }}")
+
+        if [ -n "${{ inputs.config }}" ]; then
+          ARGS+=("--config" "${{ inputs.config }}")
+        fi
+        if [ "${{ inputs.mode }}" = "verify" ] && [ "${{ inputs.skip-extract }}" = "true" ]; then
+          ARGS+=("--skip-extract")
+        fi
+        if [ "${{ inputs.no-cargo-audit }}" = "true" ]; then
+          ARGS+=("--no-cargo-audit")
+        fi
+
+        set +e
+        "$BIN" "${ARGS[@]}" > "$REPORT" 2>&1
+        CODE=$?
+        set -e
+
+        echo "exit-code=$CODE" >> "$GITHUB_OUTPUT"
+        echo "report-path=$REPORT" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "### LeanGate (${{ inputs.mode }}) — exit \`$CODE\`"
+          echo '```json'
+          head -c 16000 "$REPORT"
+          echo ""
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        cat "$REPORT"
+        if [ "${{ inputs.fail-on-findings }}" = "true" ] && [ "$CODE" -ne 0 ]; then
+          exit "$CODE"
+        fi
