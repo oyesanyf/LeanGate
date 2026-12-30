@@ -1,6 +1,6 @@
 use crate::bend::run_bend_verification;
 use crate::config::Config;
-use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_integrity};
+use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_and_manifest};
 use crate::pipeline::{audit_axioms, run_full_verification};
 use crate::python::run_python_verification;
 use crate::rattle::run_rattle_verification;
@@ -152,7 +152,7 @@ fn process_line(cfg: &Config, line: &str) -> Result<Option<Value>> {
                     }
                 }
                 "leangate_check_hygiene" => {
-                    match verify_spec_integrity(&cfg.spec_file, &cfg.spec_hash_file).and_then(|_| {
+                    match verify_spec_and_manifest(cfg).and_then(|_| {
                         check_forbidden_tokens_with_excludes(
                             &cfg.lean_project_dir,
                             cfg.strict_hygiene,
@@ -435,5 +435,58 @@ mod tests {
             serde_json::from_str(ver_cfg_true["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(p2["extraction_skipped"], true);
+    }
+
+    #[test]
+    fn check_hygiene_rejects_tampered_spec_manifest() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("leangate_mcp_manifest_{}", nanos));
+        let target_dir = dir.join("Target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let spec = target_dir.join("Spec.lean");
+        let funs = target_dir.join("Funs.lean");
+        let hash = target_dir.join("Spec.lean.sha256");
+        let manifest = dir.join("spec_manifest.sha256.json");
+
+        std::fs::write(&spec, "theorem ok : True := trivial\n").unwrap();
+        std::fs::write(&funs, "def f : Nat := 1\n").unwrap();
+        crate::hygiene::lock_spec(&spec, &hash).unwrap();
+        crate::hygiene::lock_spec_manifest(&dir, &spec, None, &manifest).unwrap();
+
+        let cfg = Config {
+            lean_project_dir: dir.clone(),
+            spec_file: spec,
+            spec_hash_file: hash,
+            spec_manifest_file: Some(manifest),
+            ..Config::default()
+        };
+
+        // Untampered passes
+        let ok_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"leangate_check_hygiene","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+
+        // Tamper Target/Funs.lean -> fails closed even though Spec.lean is intact
+        std::fs::write(&funs, "def f : Nat := 2\n").unwrap();
+        let bad_resp = process_line(
+            &cfg,
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"leangate_check_hygiene","arguments":{}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bad_resp["result"]["isError"], true);
+        let payload: Value =
+            serde_json::from_str(bad_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["ok"], false);
+        assert!(payload["error"].as_str().unwrap().contains("Target/Funs.lean"));
     }
 }

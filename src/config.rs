@@ -145,6 +145,8 @@ pub struct Config {
     pub aeneas_output_dir: Option<PathBuf>,
     pub spec_file: PathBuf,
     pub spec_hash_file: PathBuf,
+    #[serde(default)]
+    pub spec_manifest_file: Option<PathBuf>,
     pub theorem_module: String,
     pub headline_theorem: String,
     #[serde(default)]
@@ -172,6 +174,7 @@ impl Default for Config {
             aeneas_output_dir: None,
             spec_file: PathBuf::from("./lean_verify/Target/Spec.lean"),
             spec_hash_file: PathBuf::from("./lean_verify/Target/Spec.lean.sha256"),
+            spec_manifest_file: None,
             theorem_module: "Target.Spec".to_string(),
             headline_theorem: "Target.main_invariant".to_string(),
             axiom_audit_file: None,
@@ -209,6 +212,9 @@ impl Config {
             }
             resolve_relative_to_base(base, &mut cfg.spec_file);
             resolve_relative_to_base(base, &mut cfg.spec_hash_file);
+            if let Some(ref mut p) = cfg.spec_manifest_file {
+                resolve_relative_to_base(base, p);
+            }
             if let Some(ref mut p) = cfg.axiom_audit_file {
                 resolve_relative_to_base(base, p);
             }
@@ -441,6 +447,7 @@ mod tests {
             "aeneas_output_dir": "./.lake/extract",
             "spec_file": "./AgentOctopusFormal/Spec.lean",
             "spec_hash_file": "./AgentOctopusFormal/Spec.lean.sha256",
+            "spec_manifest_file": "./AgentOctopusFormal/spec_manifest.sha256.json",
             "axiom_audit_file": "./AgentOctopusFormal/AxiomAudit.lean",
             "exclude_lean_dirs": ["mathlib_ext"],
             "skip_extract": true,
@@ -464,6 +471,10 @@ mod tests {
         assert_eq!(
             loaded.spec_hash_file,
             dir.join("./AgentOctopusFormal/Spec.lean.sha256")
+        );
+        assert_eq!(
+            loaded.spec_manifest_file,
+            Some(dir.join("./AgentOctopusFormal/spec_manifest.sha256.json"))
         );
         assert_eq!(
             loaded.axiom_audit_file,
@@ -511,6 +522,7 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.strict_hygiene);
         assert!(cfg.run_cargo_audit);
+        assert!(cfg.spec_manifest_file.is_none());
         assert_eq!(cfg.backend, Backend::Lean4);
         assert!(cfg.rattle.advisory_research_preview);
         assert!(cfg.rattle.require_total);

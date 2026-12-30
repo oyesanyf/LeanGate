@@ -241,6 +241,20 @@ fn main() -> Result<()> {
         "lock-spec" => {
             let hash = hygiene::lock_spec(&cfg.spec_file, &cfg.spec_hash_file)?;
             println!("[+] Locked {} -> {}", cfg.spec_file.display(), hash);
+            if let Some(ref manifest_path) = cfg.spec_manifest_file {
+                let manifest = hygiene::lock_spec_manifest(
+                    &cfg.lean_project_dir,
+                    &cfg.spec_file,
+                    cfg.axiom_audit_file.as_deref(),
+                    manifest_path,
+                )?;
+                println!(
+                    "[+] Locked {} immutable file(s) in {} -> {}",
+                    manifest.entries.len(),
+                    manifest_path.display(),
+                    manifest.manifest_sha256
+                );
+            }
             Ok(())
         }
         "rattle-lock" => {
@@ -319,7 +333,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         "hygiene" => {
-            hygiene::verify_spec_integrity(&cfg.spec_file, &cfg.spec_hash_file)?;
+            hygiene::verify_spec_and_manifest(&cfg)?;
             let scanned = hygiene::check_forbidden_tokens_with_excludes(
                 &cfg.lean_project_dir,
                 cfg.strict_hygiene,
@@ -384,7 +398,25 @@ fn main() -> Result<()> {
             ];
             let statuses: Vec<serde_json::Value> =
                 tools.iter().map(|t| tool_status(t)).collect();
-            let mut doc = json!({ "tools": statuses });
+            let ollama_probe = pipeline::probe_loopback_json(
+                11434,
+                "/api/tags",
+                "ollama",
+                pipeline::LOOPBACK_PROBE_TIMEOUT_MS,
+            );
+            let vllm_probe = pipeline::probe_loopback_json(
+                8000,
+                "/v1/models",
+                "vllm",
+                pipeline::LOOPBACK_PROBE_TIMEOUT_MS,
+            );
+            let mut doc = json!({
+                "tools": statuses,
+                "local_inference": {
+                    "ollama": ollama_probe,
+                    "vllm": vllm_probe
+                }
+            });
             if cfg!(windows) {
                 if let Some(obj) = doc.as_object_mut() {
                     obj.insert("wsl_lean".to_string(), pipeline::probe_wsl_lean());

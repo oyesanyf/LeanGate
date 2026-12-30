@@ -1,22 +1,40 @@
 use crate::config::{
     child_path_with_tool, resolve_tool, validate_lean_identifier, Backend, Config, ALLOWED_AXIOMS,
 };
-use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_integrity};
+use crate::hygiene::{check_forbidden_tokens_with_excludes, verify_spec_and_manifest};
 use crate::rattle::{run_rattle_verification, RattleReport};
 use crate::security::enforce_security_gate;
 use anyhow::{bail, Context, Result};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_DIAG_CHARS: usize = 4000;
+const MAX_PROBE_BYTES: usize = 262_144;
+pub const LOOPBACK_PROBE_TIMEOUT_MS: u64 = 400;
 const WIN_SMART_APP_CONTROL_EXIT: i32 = -1058471934; // 0xC0E90002
 const WIN_SMART_APP_CONTROL_OS_ERROR: i32 = 4551;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticItem {
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    pub severity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VerificationReport {
@@ -27,8 +45,234 @@ pub struct VerificationReport {
     pub axioms_used: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rattle_report: Option<RattleReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<DiagnosticItem>,
     pub elapsed_ms: u128,
     pub message: String,
+}
+
+/// Parses Lean 4 / Lake diagnostic lines (`<file>:<line>:<col>: <severity>: <message>`)
+/// into structured `DiagnosticItem` records.
+pub fn parse_lake_diagnostics(output: &str) -> Vec<DiagnosticItem> {
+    let re = Regex::new(
+        r"(?m)^(?:error|warning):\s*([^:\r\n]+):(\d+):(\d+):\s*(.+)$|^([^:\r\n]+):(\d+):(\d+):\s*(error|warning|info)(?:\(([^)]+)\))?:\s*(.+)$",
+    )
+    .expect("valid diagnostic regex");
+
+    let mut items = Vec::new();
+    for caps in re.captures_iter(output) {
+        if let (Some(file), Some(line), Some(col), Some(msg)) =
+            (caps.get(1), caps.get(2), caps.get(3), caps.get(4))
+        {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let severity = if full.starts_with("warning:") {
+                "warning"
+            } else {
+                "error"
+            };
+            items.push(DiagnosticItem {
+                stage: "lake_build".to_string(),
+                file: Some(file.as_str().trim().to_string()),
+                line: line.as_str().parse().ok(),
+                column: col.as_str().parse().ok(),
+                severity: severity.to_string(),
+                code: None,
+                message: truncate_diag(msg.as_str().trim()),
+            });
+        } else if let (Some(file), Some(line), Some(col), Some(sev), Some(msg)) = (
+            caps.get(5),
+            caps.get(6),
+            caps.get(7),
+            caps.get(8),
+            caps.get(10),
+        ) {
+            items.push(DiagnosticItem {
+                stage: "lake_build".to_string(),
+                file: Some(file.as_str().trim().to_string()),
+                line: line.as_str().parse().ok(),
+                column: col.as_str().parse().ok(),
+                severity: sev.as_str().to_string(),
+                code: caps.get(9).map(|m| m.as_str().trim().to_string()),
+                message: truncate_diag(msg.as_str().trim()),
+            });
+        }
+    }
+    items
+}
+
+/// Parses a `hygiene_scan` violation string into a structured `DiagnosticItem`.
+pub fn parse_hygiene_diagnostic(err_msg: &str) -> Vec<DiagnosticItem> {
+    let re = Regex::new(r"Hygiene violation in (.+):(\d+)\s*->\s*(.+)")
+        .expect("valid hygiene diagnostic regex");
+    if let Some(caps) = re.captures(err_msg) {
+        vec![DiagnosticItem {
+            stage: "hygiene_scan".to_string(),
+            file: Some(caps[1].trim().to_string()),
+            line: caps[2].parse().ok(),
+            column: None,
+            severity: "error".to_string(),
+            code: Some("hygiene_violation".to_string()),
+            message: truncate_diag(caps[3].trim()),
+        }]
+    } else {
+        vec![fallback_diagnostic("hygiene_scan", err_msg)]
+    }
+}
+
+fn fallback_diagnostic(stage: &str, message: &str) -> DiagnosticItem {
+    DiagnosticItem {
+        stage: stage.to_string(),
+        file: None,
+        line: None,
+        column: None,
+        severity: "error".to_string(),
+        code: None,
+        message: truncate_diag(message),
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_end = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += line_end + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if pos + chunk_len > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Some(out)
+}
+
+/// Non-mutating loopback-only (`127.0.0.1`) HTTP GET JSON probe with strict timeout.
+/// Never pulls models, spawns LLMs, or mutates host environment.
+pub fn probe_loopback_json(port: u16, path: &str, service: &str, timeout_ms: u64) -> serde_json::Value {
+    let start = Instant::now();
+    let endpoint = format!("http://127.0.0.1:{}{}", port, path);
+    let timeout = Duration::from_millis(timeout_ms);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e) => {
+            return serde_json::json!({
+                "service": service,
+                "endpoint": endpoint,
+                "reachable": false,
+                "models": [],
+                "timeout_ms": timeout_ms,
+                "elapsed_ms": start.elapsed().as_millis(),
+                "error": e.to_string()
+            });
+        }
+    };
+
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
+        path, port
+    );
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        return serde_json::json!({
+            "service": service,
+            "endpoint": endpoint,
+            "reachable": false,
+            "models": [],
+            "timeout_ms": timeout_ms,
+            "elapsed_ms": start.elapsed().as_millis(),
+            "error": e.to_string()
+        });
+    }
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < MAX_PROBE_BYTES {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_PROBE_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+
+    let header_end = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(idx) => idx,
+        None => {
+            return serde_json::json!({
+                "service": service,
+                "endpoint": endpoint,
+                "reachable": false,
+                "models": [],
+                "timeout_ms": timeout_ms,
+                "elapsed_ms": start.elapsed().as_millis(),
+                "error": "incomplete HTTP response"
+            });
+        }
+    };
+
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let status_ok = headers
+        .lines()
+        .next()
+        .map(|l| l.contains(" 200 "))
+        .unwrap_or(false);
+    let is_chunked = headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let raw_body = &buf[header_end + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked_body(raw_body).unwrap_or_else(|| raw_body.to_vec())
+    } else {
+        raw_body.to_vec()
+    };
+
+    let mut models: Vec<String> = Vec::new();
+    if status_ok {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            // Ollama /api/tags format: { "models": [{ "name": "..." }] }
+            if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                        models.push(name.to_string());
+                    }
+                }
+            }
+            // OpenAI / vLLM /v1/models format: { "data": [{ "id": "..." }] }
+            if models.is_empty() {
+                if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(|n| n.as_str()) {
+                            models.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    serde_json::json!({
+        "service": service,
+        "endpoint": endpoint,
+        "reachable": status_ok,
+        "models": models,
+        "timeout_ms": timeout_ms,
+        "elapsed_ms": start.elapsed().as_millis()
+    })
 }
 
 fn truncate_diag(s: &str) -> String {
@@ -566,6 +810,11 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
         let verified = rattle_report.passed;
         let stage_reached = rattle_report.stage_reached.clone();
         let message = rattle_report.message.clone();
+        let diagnostics = if verified {
+            vec![]
+        } else {
+            vec![fallback_diagnostic(&stage_reached, &message)]
+        };
         return VerificationReport {
             verified,
             backend: backend_name,
@@ -573,12 +822,14 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
             extraction_skipped: effective_skip_extract,
             axioms_used: vec![],
             rattle_report: Some(rattle_report),
+            diagnostics,
             elapsed_ms: start.elapsed().as_millis(),
             message,
         };
     }
 
-    if let Err(e) = verify_spec_integrity(&cfg.spec_file, &cfg.spec_hash_file) {
+    if let Err(e) = verify_spec_and_manifest(cfg) {
+        let msg = e.to_string();
         return VerificationReport {
             verified: false,
             backend: backend_name,
@@ -586,12 +837,14 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
             extraction_skipped: effective_skip_extract,
             axioms_used: vec![],
             rattle_report: None,
+            diagnostics: vec![fallback_diagnostic("spec_lock", &msg)],
             elapsed_ms: start.elapsed().as_millis(),
-            message: e.to_string(),
+            message: msg,
         };
     }
 
     if let Err(e) = enforce_security_gate(&cfg.rust_crate_dir, cfg.run_cargo_audit) {
+        let msg = e.to_string();
         return VerificationReport {
             verified: false,
             backend: backend_name,
@@ -599,13 +852,15 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
             extraction_skipped: effective_skip_extract,
             axioms_used: vec![],
             rattle_report: None,
+            diagnostics: vec![fallback_diagnostic("rust_security_gate", &msg)],
             elapsed_ms: start.elapsed().as_millis(),
-            message: e.to_string(),
+            message: msg,
         };
     }
 
     if !effective_skip_extract {
         if let Err(e) = extract_and_translate(cfg) {
+            let msg = e.to_string();
             return VerificationReport {
                 verified: false,
                 backend: backend_name,
@@ -613,8 +868,9 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
                 extraction_skipped: false,
                 axioms_used: vec![],
                 rattle_report: None,
+                diagnostics: vec![fallback_diagnostic("charon_aeneas", &msg)],
                 elapsed_ms: start.elapsed().as_millis(),
-                message: e.to_string(),
+                message: msg,
             };
         }
     }
@@ -624,6 +880,7 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
         cfg.strict_hygiene,
         &cfg.exclude_lean_dirs,
     ) {
+        let msg = e.to_string();
         return VerificationReport {
             verified: false,
             backend: backend_name,
@@ -631,12 +888,18 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
             extraction_skipped: effective_skip_extract,
             axioms_used: vec![],
             rattle_report: None,
+            diagnostics: parse_hygiene_diagnostic(&msg),
             elapsed_ms: start.elapsed().as_millis(),
-            message: e.to_string(),
+            message: msg,
         };
     }
 
     if let Err(e) = run_lake_build(cfg) {
+        let msg = e.to_string();
+        let mut diagnostics = parse_lake_diagnostics(&msg);
+        if diagnostics.is_empty() {
+            diagnostics.push(fallback_diagnostic("lake_build", &msg));
+        }
         return VerificationReport {
             verified: false,
             backend: backend_name,
@@ -644,14 +907,16 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
             extraction_skipped: effective_skip_extract,
             axioms_used: vec![],
             rattle_report: None,
+            diagnostics,
             elapsed_ms: start.elapsed().as_millis(),
-            message: e.to_string(),
+            message: msg,
         };
     }
 
     let axioms = match audit_axioms(cfg) {
         Ok(a) => a,
         Err(e) => {
+            let msg = e.to_string();
             return VerificationReport {
                 verified: false,
                 backend: backend_name,
@@ -659,8 +924,9 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
                 extraction_skipped: effective_skip_extract,
                 axioms_used: vec![],
                 rattle_report: None,
+                diagnostics: vec![fallback_diagnostic("axiom_audit", &msg)],
                 elapsed_ms: start.elapsed().as_millis(),
-                message: e.to_string(),
+                message: msg,
             };
         }
     };
@@ -678,6 +944,7 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
                 "Lean 4 gate passed, but Rattle advisory backend failed closed: {}",
                 rr.message
             );
+            let diag = fallback_diagnostic(&stage_reached, &message);
             return VerificationReport {
                 verified: false,
                 backend: backend_name,
@@ -685,6 +952,7 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
                 extraction_skipped: effective_skip_extract,
                 axioms_used: axioms,
                 rattle_report,
+                diagnostics: vec![diag],
                 elapsed_ms: start.elapsed().as_millis(),
                 message,
             };
@@ -698,6 +966,7 @@ pub fn run_full_verification(cfg: &Config, skip_extract: bool) -> VerificationRe
         extraction_skipped: effective_skip_extract,
         axioms_used: axioms,
         rattle_report,
+        diagnostics: vec![],
         elapsed_ms: start.elapsed().as_millis(),
         message: if effective_skip_extract {
             "VERIFIED (extraction skipped): Rust security gate, spec lock, hygiene, lake build, and axiom gates passed.".into()
@@ -884,5 +1153,140 @@ mod tests {
         let rr = report.rattle_report.expect("rattle_report must be present");
         assert!(rr.advisory_research_preview);
         assert!(!rr.passed);
+        assert_eq!(report.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn parse_lake_and_hygiene_diagnostics_extract_structured_fields() {
+        let lake_out = "\
+error: Target/Proof.lean:14:2: type mismatch\n\
+Target/Spec.lean:42:10: error(lean.unknownIdentifier): unknown identifier 'foo'\n\
+Target/Proof.lean:18:0: warning: unused variable `x`\n";
+        let items = parse_lake_diagnostics(lake_out);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].stage, "lake_build");
+        assert_eq!(items[0].file.as_deref(), Some("Target/Proof.lean"));
+        assert_eq!(items[0].line, Some(14));
+        assert_eq!(items[0].column, Some(2));
+        assert_eq!(items[0].severity, "error");
+        assert!(items[0].message.contains("type mismatch"));
+
+        assert_eq!(items[1].code.as_deref(), Some("lean.unknownIdentifier"));
+        assert_eq!(items[1].line, Some(42));
+        assert_eq!(items[2].severity, "warning");
+
+        assert!(parse_lake_diagnostics("all good, no errors").is_empty());
+
+        let hyg = parse_hygiene_diagnostic(
+            "Hygiene violation in lean_verify/Target/Proof.lean:9 -> sorry placeholder (`sorry`)",
+        );
+        assert_eq!(hyg.len(), 1);
+        assert_eq!(hyg[0].stage, "hygiene_scan");
+        assert_eq!(hyg[0].file.as_deref(), Some("lean_verify/Target/Proof.lean"));
+        assert_eq!(hyg[0].line, Some(9));
+        assert_eq!(hyg[0].code.as_deref(), Some("hygiene_violation"));
+    }
+
+    #[test]
+    fn run_full_verification_rejects_tampered_spec_manifest_with_diagnostics() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("leangate_pipe_manifest_{}", nanos));
+        let target_dir = dir.join("Target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let spec = target_dir.join("Spec.lean");
+        let funs = target_dir.join("Funs.lean");
+        let hash = target_dir.join("Spec.lean.sha256");
+        let manifest = dir.join("spec_manifest.sha256.json");
+
+        fs::write(&spec, "theorem ok : True := trivial\n").unwrap();
+        fs::write(&funs, "def f : Nat := 1\n").unwrap();
+        crate::hygiene::lock_spec(&spec, &hash).unwrap();
+        crate::hygiene::lock_spec_manifest(&dir, &spec, None, &manifest).unwrap();
+
+        // Tamper Funs.lean while leaving Spec.lean untouched
+        fs::write(&funs, "def f : Nat := 999\n").unwrap();
+
+        let cfg = Config {
+            lean_project_dir: dir.clone(),
+            spec_file: spec,
+            spec_hash_file: hash,
+            spec_manifest_file: Some(manifest),
+            skip_extract: true,
+            ..Config::default()
+        };
+        let report = run_full_verification(&cfg, true);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!report.verified);
+        assert_eq!(report.stage_reached, "spec_lock");
+        assert!(report.message.contains("Target/Funs.lean"));
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].stage, "spec_lock");
+    }
+
+    #[test]
+    fn probe_loopback_json_parses_ollama_and_vllm_and_times_out_cleanly() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        // 1. Live loopback Ollama-format response
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ollama_port = ollama_listener.local_addr().unwrap().port();
+        let t1 = thread::spawn(move || {
+            if let Ok((mut sock, _)) = ollama_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let body = r#"{"models":[{"name":"goedel-prover-v2:8b-q4_K_M"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let ollama_res = probe_loopback_json(ollama_port, "/api/tags", "ollama", LOOPBACK_PROBE_TIMEOUT_MS);
+        t1.join().unwrap();
+        assert_eq!(ollama_res["reachable"], true);
+        assert_eq!(ollama_res["models"][0], "goedel-prover-v2:8b-q4_K_M");
+
+        // 2. Live loopback vLLM-format response
+        let vllm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let vllm_port = vllm_listener.local_addr().unwrap().port();
+        let t2 = thread::spawn(move || {
+            if let Ok((mut sock, _)) = vllm_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let body = r#"{"data":[{"id":"mistralai/Leanstral-2603"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let vllm_res = probe_loopback_json(vllm_port, "/v1/models", "vllm", LOOPBACK_PROBE_TIMEOUT_MS);
+        t2.join().unwrap();
+        assert_eq!(vllm_res["reachable"], true);
+        assert_eq!(vllm_res["models"][0], "mistralai/Leanstral-2603");
+
+        // 3. Closed loopback port fails cleanly without mutating PATH
+        let path_before = std::env::var_os("PATH");
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let t_start = Instant::now();
+        let closed_res = probe_loopback_json(closed_port, "/api/tags", "ollama", LOOPBACK_PROBE_TIMEOUT_MS);
+        assert_eq!(closed_res["reachable"], false);
+        assert!(
+            t_start.elapsed() < Duration::from_secs(3),
+            "closed port probe took too long: {:?}",
+            t_start.elapsed()
+        );
+        assert_eq!(std::env::var_os("PATH"), path_before);
     }
 }

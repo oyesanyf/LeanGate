@@ -1,9 +1,204 @@
+use crate::config::{safe_join, Config};
 use anyhow::{bail, Context, Result};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecManifest {
+    pub version: u32,
+    pub entries: BTreeMap<String, String>,
+    pub manifest_sha256: String,
+}
+
+fn compute_manifest_digest(entries: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (rel_path, digest) in entries {
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"=");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn rel_posix_inside_lean_dir(lean_dir: &Path, target: &Path) -> Result<String> {
+    let canon_base = fs::canonicalize(lean_dir).with_context(|| {
+        format!(
+            "Failed to canonicalize lean_project_dir {}",
+            lean_dir.display()
+        )
+    })?;
+    let canon_target = fs::canonicalize(target)
+        .with_context(|| format!("Failed to canonicalize {}", target.display()))?;
+    if !canon_target.starts_with(&canon_base) {
+        bail!(
+            "FAIL-CLOSED: Pinned spec manifest file ({}) must reside inside lean_project_dir ({})",
+            canon_target.display(),
+            canon_base.display()
+        );
+    }
+    if !canon_target.is_file() {
+        bail!(
+            "FAIL-CLOSED: Pinned spec manifest entry ({}) is not a file",
+            canon_target.display()
+        );
+    }
+    let rel = canon_target
+        .strip_prefix(&canon_base)
+        .context("Failed to compute relative manifest path")?;
+    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+    if rel_posix.is_empty() {
+        bail!("FAIL-CLOSED: Empty relative manifest path");
+    }
+    Ok(rel_posix)
+}
+
+/// Pins immutable Lean verification files into a JSON SHA-256 manifest,
+/// explicitly excluding mutable proof files (e.g., `Target/Proof.lean`).
+pub fn lock_spec_manifest(
+    lean_dir: &Path,
+    spec_file: &Path,
+    axiom_audit_file: Option<&Path>,
+    manifest_path: &Path,
+) -> Result<SpecManifest> {
+    let mut entries = BTreeMap::new();
+
+    // 1. Canonical spec_file (required)
+    let spec_rel = rel_posix_inside_lean_dir(lean_dir, spec_file)?;
+    entries.insert(spec_rel, compute_sha256(spec_file)?);
+
+    // 2. Standard immutable Lean project files (included when present)
+    for rel in [
+        "Target/Funs.lean",
+        "Target/Types.lean",
+        "lakefile.toml",
+        "lean-toolchain",
+    ] {
+        let candidate = lean_dir.join(rel);
+        if candidate.is_file() {
+            let norm_rel = rel_posix_inside_lean_dir(lean_dir, &candidate)?;
+            entries
+                .entry(norm_rel)
+                .or_insert(compute_sha256(&candidate)?);
+        }
+    }
+
+    // 3. Optional AxiomAudit.lean (required when configured)
+    if let Some(audit_path) = axiom_audit_file {
+        let audit_rel = rel_posix_inside_lean_dir(lean_dir, audit_path)?;
+        entries
+            .entry(audit_rel)
+            .or_insert(compute_sha256(audit_path)?);
+    }
+
+    let manifest_sha256 = compute_manifest_digest(&entries);
+    let manifest = SpecManifest {
+        version: 1,
+        entries,
+        manifest_sha256,
+    };
+
+    if let Some(parent) = manifest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let serialized = serde_json::to_string_pretty(&manifest)
+        .context("Failed to serialize spec manifest JSON")?;
+    fs::write(manifest_path, format!("{}\n", serialized)).with_context(|| {
+        format!(
+            "Failed to write spec manifest to {}",
+            manifest_path.display()
+        )
+    })?;
+    Ok(manifest)
+}
+
+/// Verifies every pinned file and the manifest self-digest in constant time.
+pub fn verify_spec_manifest(lean_dir: &Path, manifest_path: &Path) -> Result<()> {
+    if !manifest_path.exists() {
+        bail!(
+            "Missing spec manifest lock file ({}). Run `leangate lock-spec` first.",
+            manifest_path.display()
+        );
+    }
+    let raw = fs::read_to_string(manifest_path).with_context(|| {
+        format!(
+            "Failed to read spec manifest lock file {}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: SpecManifest = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "Failed to parse spec manifest lock file {}",
+            manifest_path.display()
+        )
+    })?;
+    if manifest.version != 1 {
+        bail!(
+            "FAIL-CLOSED: Unsupported spec manifest version {} (expected 1)",
+            manifest.version
+        );
+    }
+    if manifest.entries.is_empty() {
+        bail!(
+            "FAIL-CLOSED: Spec manifest {} contains zero entries",
+            manifest_path.display()
+        );
+    }
+
+    let expected_manifest_sha = manifest.manifest_sha256.trim().to_ascii_lowercase();
+    let actual_manifest_sha = compute_manifest_digest(&manifest.entries).to_ascii_lowercase();
+    if !constant_time_eq(
+        actual_manifest_sha.as_bytes(),
+        expected_manifest_sha.as_bytes(),
+    ) {
+        bail!(
+            "FAIL-CLOSED: Spec manifest {} has been tampered with (manifest_sha256 mismatch)!\n  expected: {}\n  actual:   {}",
+            manifest_path.display(),
+            expected_manifest_sha,
+            actual_manifest_sha
+        );
+    }
+
+    for (rel_path, expected_hash_raw) in &manifest.entries {
+        let joined = safe_join(lean_dir, Path::new(rel_path)).with_context(|| {
+            format!("FAIL-CLOSED: Unsafe path in spec manifest: `{}`", rel_path)
+        })?;
+        if !joined.is_file() {
+            bail!(
+                "FAIL-CLOSED: Pinned spec manifest file missing: {}",
+                rel_path
+            );
+        }
+        let expected_hash = expected_hash_raw.trim().to_ascii_lowercase();
+        let actual_hash = compute_sha256(&joined)?.to_ascii_lowercase();
+        if !constant_time_eq(actual_hash.as_bytes(), expected_hash.as_bytes()) {
+            bail!(
+                "FAIL-CLOSED: Pinned immutable file `{}` has been tampered with!\n  expected: {}\n  actual:   {}",
+                rel_path,
+                expected_hash,
+                actual_hash
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies `Spec.lean.sha256` and, when configured, the multi-file `spec_manifest_file`.
+pub fn verify_spec_and_manifest(cfg: &Config) -> Result<()> {
+    verify_spec_integrity(&cfg.spec_file, &cfg.spec_hash_file)?;
+    if let Some(ref manifest_path) = cfg.spec_manifest_file {
+        verify_spec_manifest(&cfg.lean_project_dir, manifest_path)?;
+    }
+    Ok(())
+}
 
 pub fn compute_sha256(path: &Path) -> Result<String> {
     let bytes = fs::read(path)
@@ -445,6 +640,117 @@ mod tests {
         let err = verify_spec_integrity(&spec, &hash).unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert!(err.to_string().contains("tampered"));
+    }
+
+    #[test]
+    fn spec_manifest_pins_immutable_files_and_allows_proof_edits() {
+        let dir = make_temp_dir("manifest");
+        let target_dir = dir.join("Target");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let spec = target_dir.join("Spec.lean");
+        let funs = target_dir.join("Funs.lean");
+        let types = target_dir.join("Types.lean");
+        let proof = target_dir.join("Proof.lean");
+        let audit = target_dir.join("AxiomAudit.lean");
+        let lakefile = dir.join("lakefile.toml");
+        let toolchain = dir.join("lean-toolchain");
+        let manifest_path = dir.join("spec_manifest.sha256.json");
+
+        fs::write(&spec, "theorem spec : True := trivial\n").unwrap();
+        fs::write(&funs, "def f : Nat := 1\n").unwrap();
+        fs::write(&types, "structure S where x : Nat\n").unwrap();
+        fs::write(&proof, "theorem p : True := trivial\n").unwrap();
+        fs::write(&audit, "#print axioms spec\n").unwrap();
+        fs::write(&lakefile, "name = \"demo\"\n").unwrap();
+        fs::write(&toolchain, "leanprover/lean4:v4.36.0\n").unwrap();
+
+        // Missing manifest fails closed
+        assert!(verify_spec_manifest(&dir, &manifest_path).is_err());
+
+        let manifest = lock_spec_manifest(&dir, &spec, Some(&audit), &manifest_path).unwrap();
+        assert!(manifest.entries.contains_key("Target/Spec.lean"));
+        assert!(manifest.entries.contains_key("Target/Funs.lean"));
+        assert!(manifest.entries.contains_key("Target/Types.lean"));
+        assert!(manifest.entries.contains_key("Target/AxiomAudit.lean"));
+        assert!(manifest.entries.contains_key("lakefile.toml"));
+        assert!(manifest.entries.contains_key("lean-toolchain"));
+        assert!(
+            !manifest.entries.contains_key("Target/Proof.lean"),
+            "Proof.lean must remain mutable for proof authors"
+        );
+
+        assert!(verify_spec_manifest(&dir, &manifest_path).is_ok());
+
+        // Editing Proof.lean must still pass manifest check
+        fs::write(&proof, "theorem p : True := by exact trivial\n").unwrap();
+        assert!(verify_spec_manifest(&dir, &manifest_path).is_ok());
+
+        // Tampering any pinned immutable file must fail closed
+        for (label, path, orig, tampered) in [
+            (
+                "Target/Funs.lean",
+                &funs,
+                "def f : Nat := 1\n",
+                "def f : Nat := 2\n",
+            ),
+            (
+                "Target/Types.lean",
+                &types,
+                "structure S where x : Nat\n",
+                "structure S where x : Int\n",
+            ),
+            (
+                "lakefile.toml",
+                &lakefile,
+                "name = \"demo\"\n",
+                "name = \"demo\"\nrequire evil from git \"https://example.com\"\n",
+            ),
+            (
+                "lean-toolchain",
+                &toolchain,
+                "leanprover/lean4:v4.36.0\n",
+                "leanprover/lean4:v4.9.0\n",
+            ),
+            (
+                "Target/AxiomAudit.lean",
+                &audit,
+                "#print axioms spec\n",
+                "-- weakened\n",
+            ),
+        ] {
+            fs::write(path, tampered).unwrap();
+            let err = verify_spec_manifest(&dir, &manifest_path).unwrap_err();
+            assert!(
+                err.to_string().contains("tampered") && err.to_string().contains(label),
+                "expected tamper error mentioning {}, got: {}",
+                label,
+                err
+            );
+            fs::write(path, orig).unwrap();
+            assert!(verify_spec_manifest(&dir, &manifest_path).is_ok());
+        }
+
+        // Tampering manifest JSON entry hash without updating manifest_sha256 fails closed
+        let mut bad = manifest.clone();
+        bad.entries
+            .insert("Target/Funs.lean".to_string(), "0".repeat(64));
+        fs::write(&manifest_path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+        let err_manifest = verify_spec_manifest(&dir, &manifest_path).unwrap_err();
+        assert!(err_manifest.to_string().contains("manifest_sha256"));
+
+        // Traversal entry even with recomputed manifest_sha256 fails closed
+        let mut trav_entries = BTreeMap::new();
+        trav_entries.insert("../secret.lean".to_string(), "0".repeat(64));
+        let trav = SpecManifest {
+            version: 1,
+            manifest_sha256: compute_manifest_digest(&trav_entries),
+            entries: trav_entries,
+        };
+        fs::write(&manifest_path, serde_json::to_string_pretty(&trav).unwrap()).unwrap();
+        assert!(verify_spec_manifest(&dir, &manifest_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -225,4 +225,11 @@ else
   fail_and_exit
 fi
 
+if python3 "$REPO_ROOT/scripts/test_proof_orchestrator.py"; then
+  record_pass "Stage 5c: scripts/test_proof_orchestrator.py"
+else
+  record_fail "Stage 5c: scripts/test_proof_orchestrator.py"
+  fail_and_exit
+fi
+
 print_summary

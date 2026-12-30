@@ -11,7 +11,7 @@ Use this workflow to run LeanGate's authoritative Rust-to-Lean 4 formal verifica
 
 `leangate verify` executes these fail-closed stages in order and stops immediately on the first failure:
 
-1. **`spec_lock`**: Constant-time SHA-256 comparison of `spec_file` against `spec_hash_file`. Missing lock files or hash mismatches fail closed.
+1. **`spec_lock`**: Constant-time SHA-256 comparison of `spec_file` against `spec_hash_file`. When `spec_manifest_file` is configured, also verifies every entry and `manifest_sha256` across `Spec.lean`, `Target/Funs.lean`, `Target/Types.lean`, `lakefile.toml`, `lean-toolchain`, and optional `axiom_audit_file` (closing `--skip-extract` tampering while leaving `Target/Proof.lean` mutable). Missing lock files or hash mismatches fail closed.
 2. **`rust_security_gate`**: Lexes all `.rs` files under `rust_crate_dir` (including `build.rs`, ignoring `target`, `.git`, `.lake`) and fails on:
    - `unsafe { ... }`, `unsafe fn`, `unsafe trait|impl|extern`
    - Raw pointers (`*mut`, `*const`, `&raw mut`, `&raw const`) and `from_raw`
@@ -32,7 +32,7 @@ Use this workflow to run LeanGate's authoritative Rust-to-Lean 4 formal verifica
    - Validates `theorem_module` and `headline_theorem` with strict ASCII Lean identifier rules (blocks newlines, `#eval`, semicolons, spaces).
    - Runs `lake env lean --stdin` importing `theorem_module` and executing `#print axioms <headline_theorem>`.
    - When `axiom_audit_file` is configured (e.g., `AxiomAudit.lean`), verifies via canonical path check that it resides strictly inside `lean_project_dir` and does not start with `-`, runs `lake env lean <rel_path>`, parses the **full untruncated** output, requires at least one `#print axioms` match, and verifies all axioms belong to `{"propext", "Classical.choice", "Quot.sound"}`.
-7. **`complete`**: Returns `"verified": true` with `axioms_used` and `elapsed_ms`.
+7. **`complete`**: Returns `"verified": true` with `axioms_used` and `elapsed_ms`. On failure, `VerificationReport` emits an additive structured `diagnostics` array (`stage`, `file`, `line`, `column`, `severity`, `code`, `message`) parsed from `lake build --wfail` and `hygiene_scan` (omitted when empty for backward compatibility).
 
 ## CLI & MCP Usage
 

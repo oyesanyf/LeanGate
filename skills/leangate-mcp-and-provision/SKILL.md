@@ -13,6 +13,7 @@ Use this skill to inspect toolchains, provision WSL2/Linux verification dependen
 `rustc`, `cargo`, `cargo-audit`, `charon`, `aeneas`, `elan`, `lake`, `lean`, `leanchecker`, `rattle`, `antt`, `bend`, `bazel`, `bazelisk`, `python3`, `pip-audit`.
 
 - Probe flags: `charon --help`, `aeneas -help`, and `--version` for all other tools.
+- Also includes non-mutating 400ms loopback probes under `local_inference` for Ollama (`http://127.0.0.1:11434/api/tags`) and optional vLLM (`http://127.0.0.1:8000/v1/models`). Never pulls models, spawns LLMs, or mutates `PATH`/Registry.
 - On Windows (`cfg!(windows)`), `doctor` also populates `wsl_lean` (`$HOME/.elan/bin/lean --version`), `wsl_rattle` (`rattle`, `antt`, `bazel`/`bazelisk` under `$HOME/.local/bin:$HOME/.cargo/bin`), and `wsl_bend` (`bend` under `$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.elan/bin`).
 
 ```bash
